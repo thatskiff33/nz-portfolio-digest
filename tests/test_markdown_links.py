@@ -111,7 +111,7 @@ def link_errors(source):
 
 @pytest.mark.parametrize(
     "source",
-    [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))],
+    [*sorted(ROOT.glob("*.md")), *sorted((ROOT / "docs").glob("*.md"))],
     ids=lambda path: path.name,
 )
 def test_documentation_links_resolve(source):

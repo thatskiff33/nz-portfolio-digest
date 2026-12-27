@@ -1,0 +1,19 @@
+# Protected paths: a PR touching any of these needs the owner's approval on its exact head.
+# See SECURITY.md. tests/test_workflow_policy.py fails if a path is dropped from this list.
+# pyproject.toml and uv.lock are left out on purpose, so dependency updates can merge
+# without the owner once the CI security job is green.
+
+/.github/ @thatskiff33
+/.sekreton/ @thatskiff33
+/scripts/ @thatskiff33
+/deploy/ @thatskiff33
+/Dockerfile @thatskiff33
+/.dockerignore @thatskiff33
+/compose.yaml @thatskiff33
+/AGENTS.md @thatskiff33
+/CLAUDE.md @thatskiff33
+/SECURITY.md @thatskiff33
+/docs/WORKING-AGREEMENT.md @thatskiff33
+/tests/test_workflow_policy.py @thatskiff33
+/tests/test_hidden_text.py @thatskiff33
+/tests/test_commit_emails.py @thatskiff33

@@ -34,6 +34,11 @@ dev = [
     # Starlette's TestClient uses this. Without it, tests fall back to httpx and warn.
     "httpx2>=2",
 ]
+# Scanners for the CI security job. Pinned exactly, so a new release cannot change the gate.
+security = [
+    "pip-audit==2.10.1",
+    "zizmor==1.33.1",
+]
 
 [project.scripts]
 portfolio-digest = "portfolio_digest.cli:main"

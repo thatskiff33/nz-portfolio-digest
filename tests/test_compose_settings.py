@@ -5,30 +5,13 @@ from pathlib import Path
 
 import pytest
 import yaml
+from conftest import UniqueKeySafeLoader
 
 from portfolio_digest.alerts import PushSettings
 from portfolio_digest.config import GmailSettings, Settings
 from portfolio_digest.mailers import MailSettings
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-class UniqueKeySafeLoader(yaml.SafeLoader):
-    """Reject duplicate mapping keys that PyYAML normally silently overwrites."""
-
-    def construct_mapping(self, node, deep=False):
-        keys = set()
-        for key_node, _ in node.value:
-            key = self.construct_object(key_node, deep=deep)
-            if key in keys:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    f"found duplicate key {key!r}",
-                    key_node.start_mark,
-                )
-            keys.add(key)
-        return super().construct_mapping(node, deep=deep)
 
 
 @pytest.mark.parametrize(

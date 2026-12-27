@@ -8,6 +8,7 @@ at real data. As a safety net, the tests refuse to run unless the database name 
 import os
 
 import pytest
+import yaml
 from sqlalchemy import Engine, make_url, text
 
 from portfolio_digest import migrate
@@ -15,6 +16,24 @@ from portfolio_digest.config import get_settings
 from portfolio_digest.db import make_engine
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
+
+
+class UniqueKeySafeLoader(yaml.SafeLoader):
+    """Reject duplicate mapping keys that PyYAML normally silently overwrites."""
+
+    def construct_mapping(self, node, deep=False):
+        keys = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if key in keys:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+            keys.add(key)
+        return super().construct_mapping(node, deep=deep)
 
 
 def _reset_schema(engine: Engine) -> None:

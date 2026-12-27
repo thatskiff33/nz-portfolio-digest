@@ -22,21 +22,32 @@ PROTECTED_PATHS = {
     "/Dockerfile",
     "/.dockerignore",
     "/compose.yaml",
-    "/AGENTS.md",
-    "/CLAUDE.md",
+    "AGENTS.md",
+    "CLAUDE.md",
     "/SECURITY.md",
     "/docs/WORKING-AGREEMENT.md",
     "/tests/test_workflow_policy.py",
     "/tests/test_hidden_text.py",
     "/tests/test_commit_emails.py",
 }
+# Files that should not exist, but would weaken a guard or steer an agent if a PR added them.
+PROTECTED_IF_ADDED = {
+    "AGENTS.override.md",
+    "CLAUDE.local.md",
+    ".agents/",
+    ".claude/",
+    ".codex/",
+    ".mcp.json",
+    "/compose*.y*ml",
+    "/docker-compose*.y*ml",
+    "/.gitleaks.toml",
+    "/.gitleaksignore",
+}
 
 PINNED_ACTION = re.compile(r"[\w.-]+/[\w.-]+(?:/[\w./-]+)?@[0-9a-f]{40}")
 PINNED_IMAGE = re.compile(r"\S+@sha256:[0-9a-f]{64}")
 # These run with the base repo's token and secrets while handling a stranger's PR.
 UNSAFE_TRIGGERS = {"pull_request_target", "workflow_run"}
-# Text a PR author controls. Pass it through `env:` instead, as pr-text.yml does.
-EVENT_TEXT_IN_SCRIPT = re.compile(r"\$\{\{[^}]*\bgithub\.(?:event\.|head_ref\b)")
 READ_ONLY = {"contents": "read"}
 # Job permissions beyond READ_ONLY, by workflow file name.
 EXTRA_PERMISSIONS = {"codeql.yml": {"security-events": "write"}}
@@ -73,8 +84,9 @@ def workflow_problems(name, workflow):
                 and step.get("with", {}).get("persist-credentials") is not False
             ):
                 problems.append(f"{job_name}: checkout keeps its credentials")
-            if EVENT_TEXT_IN_SCRIPT.search(step.get("run", "")):
-                problems.append(f"{job_name}: event text interpolated into a script")
+            # It may hold text a PR author controls. Use `env:` instead, as pr-text.yml does.
+            if "${{" in step.get("run", ""):
+                problems.append(f"{job_name}: expression interpolated into a script")
     return problems
 
 
@@ -132,6 +144,7 @@ jobs:
         ("        with:\n          persist-credentials: false\n", "", "keeps its credentials"),
         ("$TITLE", "${{ github.event.pull_request.title }}", "interpolated"),
         ("$TITLE", "${{github.head_ref}}", "interpolated"),
+        ("$TITLE", "${{ format('{0}', GitHub.Event['number']) }}", "interpolated"),
     ],
 )
 def test_weakened_workflow_is_reported(safe, weakened, problem):
@@ -154,12 +167,12 @@ def test_container_images_are_pinned_by_digest():
 
 def test_dependabot_waits_a_week_after_a_release():
     updates = load((ROOT / ".github" / "dependabot.yml").read_text())["updates"]
-    cooldowns = {
-        entry["package-ecosystem"]: entry.get("cooldown", {}).get("default-days", 0)
+    assert updates
+    assert [
+        entry["package-ecosystem"]
         for entry in updates
-    }
-    assert cooldowns
-    assert {name: days for name, days in cooldowns.items() if days < 7} == {}
+        if entry.get("cooldown", {}).get("default-days", 0) < 7
+    ] == []
 
 
 def test_protected_paths_need_the_owner():
@@ -167,5 +180,5 @@ def test_protected_paths_need_the_owner():
     rules = [line.split() for line in lines if line.strip() and not line.startswith("#")]
     # The last matching rule wins on GitHub, so one rule without the owner could undo another.
     assert [rule for rule in rules if rule[1:] != [OWNER]] == []
-    assert {rule[0] for rule in rules} >= PROTECTED_PATHS
+    assert {rule[0] for rule in rules} >= PROTECTED_PATHS | PROTECTED_IF_ADDED
     assert [path for path in PROTECTED_PATHS if not (ROOT / path.lstrip("/")).exists()] == []

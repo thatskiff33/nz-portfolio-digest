@@ -34,7 +34,8 @@ agent does the GitHub steps.
 2. **Turn on auto-merge for every task** (`auto_merge: true` on create, or `set_auto_merge`
    before it reaches diff review).
    - The task then merges by itself once its verification is green, Sekreton's review has
-     finished, nothing conflicts and no comments are waiting.
+     finished, nothing conflicts and no comments are waiting. That does not replace step 6: a
+     PR touching a protected path still waits for the owner.
 3. **Approve plans.** When a task is waiting on a person at planning, choose the
    **Recommended** option for each choice, record anything significant on the issue, and
    `approve_plan`.
@@ -53,14 +54,16 @@ agent does the GitHub steps.
    - **Red CI on its PR:** `request_changes` with the log excerpt.
    - **Last resort:** fix it yourself only on an existing Sekreton PR branch when
      Sekreton cannot take the change, for example a conflict it cannot resolve. Do the
-     checks in step 6, then use `gh pr merge <n> --squash --delete-branch` so the squash is
-     still credited to sekreton[bot].
+     checks and merge in step 6, so the squash is still credited to sekreton[bot].
 6. **Land the PR Sekreton opens** (head branch `sekreton/.../nzp-<n>`).
+   - Check that the PR's base is `main`, and note its head commit. Every check below is on
+     that commit; if the head changes, start again.
    - Wait for CI to be green on the exact head.
    - **Check for protected paths:** list every file with
      `gh api --paginate repos/{owner}/{repo}/pulls/<n>/files`, including the
      `previous_filename` of a moved file, and compare them with `.github/CODEOWNERS` as it
-     is on `main`, not as the PR changes it.
+     is on `main`, not as the PR changes it. GitHub lists at most 3,000 files, so treat a PR
+     whose `changed_files` count is higher than the list as protected.
    - **If any file matches, get the owner's approval first.** Post one comment asking for the
      review, then carry on with other work. Merge only when
      `gh api --paginate repos/{owner}/{repo}/pulls/<n>/reviews` shows the latest review by
@@ -70,7 +73,8 @@ agent does the GitHub steps.
    - Post a short plain-English **✅ Ready to merge** comment: what was built, Sekreton's
      review result, the CI result and any carry-forwards.
    - Make sure the body says `Closes #<n>`, then
-     `gh pr merge <n> --squash --delete-branch`.
+     `gh pr merge <n> --squash --delete-branch --match-head-commit <sha>`, so a commit
+     pushed after your checks cannot be merged with them.
    - Tick the issue on the epic checklist and confirm the issue closed.
 7. **Carry-forwards become Sekreton tasks** (with auto-merge on). Raise a `needs-decision`
    issue only for a real owner choice, give it a Recommended option, and use that option
@@ -84,8 +88,8 @@ agent does the GitHub steps.
   PR is authored by sekreton[bot]. Directing agents do not open PRs or push commits
   themselves, except for a last-resort fix on an existing Sekreton PR branch when
   Sekreton cannot take the change, as described in step 5.
-- **Sekreton's PRs:** merge with `gh pr merge <n> --squash --delete-branch` so GitHub
-  credits the squash to the PR's author, sekreton[bot], at its no-reply address.
+- **Sekreton's PRs:** merge with the squash command in step 6 so GitHub credits the squash
+  to the PR's author, sekreton[bot], at its no-reply address.
 - **If someone ever has to open a PR as `thatskiff33-agents`:** first check that the
   account's GitHub setting "Keep my email addresses private" is on. Do not merge it
   otherwise; note it on the epic.

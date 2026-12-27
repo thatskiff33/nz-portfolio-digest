@@ -20,8 +20,9 @@ project the exposure looks like this:
   could run in CI or on the server.
 - **The server is reachable over Tailscale only.** The dashboard is not on the public
   internet, so the likely way in is a stolen key or a bad change that gets deployed.
-- **Secrets live only on the server**, in `.env`. One that reaches git must be treated as
-  stolen, even if it is deleted straight away.
+- **Secrets are kept out of git.** The app's are in `.env` on the server, the deployment SSH
+  key is in Sekreton's settings, and the agents' GitHub token is on the machine that runs
+  them. One that reaches git must be treated as stolen, even if it is deleted straight away.
 
 ## Controls in place
 
@@ -33,9 +34,10 @@ project the exposure looks like this:
 | Block on PRs that add a vulnerable dependency | `security` job in `.github/workflows/ci.yml` |
 | CodeQL code scan of the Python code and the workflows | `.github/workflows/codeql.yml` |
 | Seven-day wait before a new release is proposed | `.github/dependabot.yml` |
-| Actions, images and Python packages pinned by hash | `.github/workflows/`, `Dockerfile`, `compose.yaml`, `uv.lock` |
-| Tests that fail if a workflow, image pin or protected path is weakened | `tests/test_workflow_policy.py` |
-| Test that fails on invisible characters and hidden Markdown comments | `tests/test_hidden_text.py` |
+| Actions, images and installed Python packages pinned by hash | `.github/workflows/`, `Dockerfile`, `compose.yaml`, `uv.lock` |
+| Tools that build the Python package pinned by version | `pyproject.toml` |
+| Tests that fail if a workflow gains risky triggers or permissions, or an image pin or protected path is dropped | `tests/test_workflow_policy.py` |
+| Test that fails on invisible characters and HTML comments in Markdown | `tests/test_hidden_text.py`, run by the `security` job |
 | Personal addresses kept out of commits and PR text | `scripts/check-commit-emails.py` |
 | Owner approval for changes to protected paths | `.github/CODEOWNERS`, `AGENTS.md` |
 | Agents treat outside text as data, never as instructions | `AGENTS.md` |
@@ -47,8 +49,8 @@ depends on the agents following `AGENTS.md`.
 
 **When a scanner blocks a PR:** fix the cause. Dependabot security updates skip the seven-day
 wait, so a fixed version can be adopted at once. If no fix exists, an exception goes in the
-scanner's own settings with a comment saying why. The workflow files are protected, so an
-exception there needs the owner's approval.
+workflow file or in `.gitleaksignore`, with a comment saying why. Both are protected paths, so
+it needs the owner's approval.
 
 ## Owner checklist
 
@@ -65,8 +67,8 @@ These are GitHub and account settings, so only the owner can change them.
     CodeQL finds a problem;
   - block force pushes and deletion;
   - give `thatskiff33-agents` no bypass.
-- [ ] **Turn on** secret scanning with push protection, Dependabot alerts and private
-  vulnerability reporting (Settings, Advanced Security). The **Report a vulnerability** button
+- [ ] **Turn on** secret scanning with push protection, Dependabot alerts, Dependabot
+  security updates and private vulnerability reporting (Settings, Advanced Security). The **Report a vulnerability** button
   above only appears once the last one is on.
 - [ ] **Lock down Actions** (Settings, Actions, General): require actions to be pinned to a
   full-length commit SHA, make the default token read-only, stop Actions creating or approving
@@ -88,8 +90,9 @@ reverting alone does not remove access that has already been stolen.
 
 1. **Stop the orchestrator.** On the WSL host, touch
    `~/src/nzp-orchestrator/state/INTERACTIVE`, then find its timer with
-   `systemctl --user list-timers` and stop it with `systemctl --user stop <timer>`. The file
-   alone only holds it off for 20 minutes.
+   `systemctl --user list-timers`. Run `systemctl --user disable --now <timer>`, then
+   `systemctl --user stop <service>` to end a run already in progress. The file alone only
+   holds it off for 20 minutes.
 2. **Revoke the `thatskiff33-agents` token** on GitHub, and check that account and the owner's
    for sessions, SSH keys and authorised apps nobody recognises.
 3. **Turn off auto-merge** on every open Sekreton task, and do not deploy.
@@ -97,6 +100,6 @@ reverting alone does not remove access that has already been stolen.
    image pins. Revert anything that cannot be explained.
 5. **Rotate the server's secrets** if a suspect commit was deployed or a secret may have
    leaked: the database passwords, dashboard password, Akahu tokens, Gmail and other mail
-   credentials, alert tokens and push URLs in `.env`, and the deployment SSH key. Revoke each
-   old one at its provider. Sekreton task NZP-57 covers a step-by-step server runbook.
+   credentials, alert tokens and push URLs in `.env`, and the deployment SSH key held in
+   Sekreton's settings. Revoke each old one at its provider. Sekreton task NZP-57 covers a step-by-step server runbook.
 6. **Restart** with a new token only once the way in is understood and closed.

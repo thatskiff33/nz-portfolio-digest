@@ -73,6 +73,8 @@ These are GitHub and account settings, so only the owner can change them.
   PRs, and require approval for workflows on PRs from forks.
 - [ ] **Sign in with a passkey or security key** on both `thatskiff33` and
   `thatskiff33-agents`.
+- [ ] **Keep the owner's GitHub login and tokens off the machines agents use**, including the
+  WSL host. An agent that can act as `thatskiff33` can give the owner's approval.
 - [ ] **Replace the agents' token** with a fine-grained one: this repo only, no admin
   permission, expiring in 90 days or less.
 - [ ] **Update the orchestrator:** copy the "Untrusted input" and protected-path rules from

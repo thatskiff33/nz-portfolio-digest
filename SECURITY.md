@@ -68,8 +68,8 @@ These are GitHub and account settings, so only the owner can change them.
   - block force pushes and deletion;
   - give `thatskiff33-agents` no bypass.
 - [ ] **Turn on** secret scanning with push protection, Dependabot alerts, Dependabot
-  security updates and private vulnerability reporting (Settings, Advanced Security). The **Report a vulnerability** button
-  above only appears once the last one is on.
+  security updates and private vulnerability reporting (Settings, Advanced Security). The
+  **Report a vulnerability** button above only appears once the last one is on.
 - [ ] **Lock down Actions** (Settings, Actions, General): require actions to be pinned to a
   full-length commit SHA, make the default token read-only, stop Actions creating or approving
   PRs, and require approval for workflows on PRs from forks.
@@ -101,5 +101,6 @@ reverting alone does not remove access that has already been stolen.
 5. **Rotate the server's secrets** if a suspect commit was deployed or a secret may have
    leaked: the database passwords, dashboard password, Akahu tokens, Gmail and other mail
    credentials, alert tokens and push URLs in `.env`, and the deployment SSH key held in
-   Sekreton's settings. Revoke each old one at its provider. Sekreton task NZP-57 covers a step-by-step server runbook.
+   Sekreton's settings. Revoke each old one at its provider. Sekreton task NZP-57
+   covers a step-by-step server runbook.
 6. **Restart** with a new token only once the way in is understood and closed.

@@ -43,6 +43,18 @@ security = [
 [project.scripts]
 portfolio-digest = "portfolio_digest.cli:main"
 
+# uv.lock leaves out the tools that build this package, so pin them and what they pull in.
+[tool.uv]
+build-constraint-dependencies = [
+    "editables==0.6",
+    "hatchling==1.33.0",
+    "packaging==26.4",
+    "pathspec==1.1.1",
+    "pluggy==1.7.0",
+    "tomlkit==0.15.3",
+    "trove-classifiers==2026.9.21.13",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/portfolio_digest"]
 

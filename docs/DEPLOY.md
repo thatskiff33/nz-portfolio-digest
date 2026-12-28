@@ -3,7 +3,7 @@
 The app runs as its own Docker Compose project, `portfolio-digest`, with its own Postgres
 container. It is fully separate from anything else on the server, including any existing
 Postgres 18. The dashboard publishes only a loopback or Tailscale host port; the database
-is not published. It needs Docker Engine 25.0.5 or later: see
+is not published. It needs Docker Engine 28.0.0 or later: see
 [Container networks](#container-networks).
 
 If a key may have been stolen or the server broken into, go to [INCIDENT.md](INCIDENT.md).
@@ -634,8 +634,9 @@ What this does not do:
 - **It does not protect the server from its own containers.** A container can still connect
   to services listening on all of the server's addresses, such as SSH.
 
-Docker Engine 25.0.5 or later is needed because older versions forward DNS lookups even from
-an internal network. Check with `docker version`.
+Docker Engine 28.0.0 or later is needed. Older versions let other machines on your home
+network reach a port published to `127.0.0.1`, and those before 25.0.5 also forward DNS
+lookups from an internal network. Check with `docker version`.
 
 After any change here, or to Docker itself, check the running server:
 
@@ -720,7 +721,8 @@ can act globally because clients share the apparent address. Forwarded headers a
 not trusted. A global ceiling of 50 failures in five minutes also limits attempts
 across all clients. Restarting web revokes sessions and resets these limits.
 Do not run multiple workers or replicas.
-Rotate the password by editing `.env` and recreating web. Access logs are disabled and
+Rotate the password by editing `.env` and recreating web and scheduler, which both hold it:
+see [INCIDENT.md](INCIDENT.md#database-and-dashboard). Access logs are disabled and
 password fields are never returned in error responses.
 
 Use the CLI import commands in [IMPORTING.md](IMPORTING.md) for broker files. The dashboard
@@ -792,9 +794,16 @@ docker compose up -d db backup scheduler         # add web if you use the dashbo
 ```
 
 Set `BACKUP_UID` and `BACKUP_GID` to what `id -u` and `id -g` print for the new user. If you
-use the Akahu timer, run `export XDG_RUNTIME_DIR=/run/user/$(id -u)` and then install it again
-from [Akahu setup](AKAHU.md#nightly-run-and-monitoring). From now on, run the commands in this
-guide as this user, starting with `sudo -iu <deploy-user>` from your own account.
+use the Akahu timer, first let this user's sessions manage it, then install it again from
+[Akahu setup](AKAHU.md#nightly-run-and-monitoring):
+
+```sh
+echo 'export XDG_RUNTIME_DIR=/run/user/$(id -u)' >> ~/.profile
+. ~/.profile
+```
+
+From now on, run the commands in this guide as this user, starting with
+`sudo -iu <deploy-user>` from your own account.
 
 ### 2. Limit the key
 
@@ -856,8 +865,13 @@ from your computer:
 Run the `server` action once. If it fails with `portfolio-digest-update: command not found`,
 the key is not limited: go back to step 2.
 
-Whoever steals this key can still start updates, each with a backup and a short restart.
-Deleting its line from `authorized_keys` stops that. See [INCIDENT.md](INCIDENT.md).
+**If you used this action before, remove the old key.** It can still open a full shell. Delete
+its line from `~/.ssh/authorized_keys` in the account it signed in to, and delete the
+`DEPLOY_CHECKOUT` secret, which is no longer used.
+
+Whoever steals this key can still start updates, each with a backup and a short restart, or
+cut one off part-way and leave the app stopped. Deleting its line from `authorized_keys` stops
+that. See [INCIDENT.md](INCIDENT.md).
 
 ### Price and movement alerts
 

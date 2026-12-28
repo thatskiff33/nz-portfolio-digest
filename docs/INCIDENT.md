@@ -17,8 +17,8 @@ Some of what you need cannot be on the server, so write down privately, before y
 where you keep the backup decryption key and how you sign in to the Tailscale admin console.
 
 In the commands, replace anything in `<angle brackets>`. If you have set up the
-[deploy user](DEPLOY.md#optional-sekreton-deployment-action), run the `docker` commands as
-that user and the `sudo` commands as your own.
+[deploy user](DEPLOY.md#optional-sekreton-deployment-action), run the `docker` and
+`systemctl --user` commands as that user and the `sudo` commands as your own.
 
 ## 1. Cut the server off
 
@@ -29,9 +29,11 @@ that user and the `sudo` commands as your own.
    copy of the key is useless too.
 3. **Unplug its network cable, or turn off its Wi-Fi, if someone may still be in.** Leaving
    Tailscale does not stop the server reaching the internet, or your home network reaching it.
-4. **Stop the app.** Use `stop`, not `down`: `down` deletes the containers and their logs.
+4. **Stop the app**, and first the nightly Akahu timer, which would start the database again.
+   Use `stop`, not `down`: `down` deletes the containers and their logs.
 
    ```sh
+   systemctl --user disable --now portfolio-digest-akahu.timer    # only if installed
    cd ~/portfolio-digest
    docker compose stop
    ```
@@ -40,27 +42,33 @@ Do not run any deploy or update until you reach step 5.
 
 ## 2. Save the evidence
 
-Do this before changing anything else. Recreating a container deletes its logs.
+Do this before changing anything else on the server. Recreating a container deletes its logs.
+Copied keys keep working while you do it, so if someone can help, have them start revoking at
+the providers ([step 3](#3-replace-every-secret)) from another computer, mail accounts first.
 
 ```sh
-umask 077
-mkdir ~/incident
-cd ~/portfolio-digest
-docker compose logs --timestamps --no-color > ~/incident/compose.log
-docker ps -a --no-trunc > ~/incident/containers.txt
-docker images --digests > ~/incident/images.txt
-git log -5 > ~/incident/release.txt
-git status --ignored >> ~/incident/release.txt
+(
+  umask 077
+  mkdir -p ~/incident
+  cd ~/portfolio-digest
+  docker compose logs --timestamps --no-color > ~/incident/compose.log
+  docker ps -a --no-trunc > ~/incident/containers.txt
+  docker images --digests > ~/incident/images.txt
+  git log -5 > ~/incident/release.txt
+  git status --ignored >> ~/incident/release.txt
+)
 ```
 
 Then the system's own logs, as a user with sudo:
 
 ```sh
-umask 077
-mkdir -p ~/incident
-sudo journalctl --since "60 days ago" > ~/incident/journal.log
-sudo journalctl -t sshd -t sshd-session > ~/incident/ssh.log
-sudo cat /var/log/auth.log > ~/incident/auth.log # older systems only
+(
+  umask 077
+  mkdir -p ~/incident
+  sudo journalctl --since "60 days ago" > ~/incident/journal.log
+  sudo journalctl -t sshd -t sshd-session > ~/incident/ssh.log
+  sudo cat /var/log/auth.log > ~/incident/auth.log # older systems only
+)
 ```
 
 Copy both `incident` folders to a USB stick or another computer, then keep them private: they
@@ -69,23 +77,21 @@ can hold personal details. Never attach them to a GitHub issue.
 ## 3. Replace every secret
 
 Work from another computer you trust. Revoke each old secret as soon as the provider lets
-you, because that is what locks the attacker out. Then put its replacement in `.env`.
+you, because that is what locks the attacker out.
 
-**If someone may have had root or Docker access, do not put new secrets on this server yet.**
-Docker access is as good as root, and anything on the machine could still be reading `.env`.
-Revoke everything now, keep the replacements in your password manager, and reinstall the
-server before using them (step 4).
+**If you are working through all five steps, do not put any replacement on the server yet.**
+Anything left behind on it could read the new `.env`. Keep the replacements in your password
+manager until step 5, after you have searched or reinstalled the server.
 
-Use only the rows for services you have set up. The last column is for replacing one secret
-by itself:
+Use only the rows for services you have set up. If you are replacing one secret by itself, put
+the replacement in `.env` and recreate the services in the last column:
 
 ```sh
 docker compose up -d --no-deps --force-recreate <services>
 ```
 
-`docker compose restart` is not enough: it keeps the old values from `.env`. In a full
-incident, leave everything stopped and recreate it all in step 5. The `migrate` service, which
-also runs the Akahu sync, reads `.env` afresh every time, so it is never listed.
+`docker compose restart` is not enough: it keeps the old values from `.env`. The `migrate`
+service, which also runs the Akahu sync, reads `.env` afresh every time, so it is never listed.
 
 ### Database and dashboard
 
@@ -110,8 +116,8 @@ also runs the Akahu sync, reads `.env` afresh every time, so it is never listed.
 | --- | --- | --- | --- |
 | `GMAIL_APP_PASSWORD` | [Google app passwords](https://myaccount.google.com/apppasswords): delete it. It could read and send mail for the whole account, so check the account's recent activity, filters and forwarding too | Create a new one: see [Gmail](DEPLOY.md#gmail-default) | `scheduler` |
 | `POSTMARK_SERVER_TOKEN` | Postmark, the server's API Tokens tab: delete the old token once a new one exists | Generate a new token there | `scheduler` |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | AWS IAM, the user's Security credentials: deactivate, then delete, the access key | Create a new access key there | `scheduler` |
-| `AWS_SESSION_TOKEN` | AWS IAM, the role it came from: revoke active sessions. Deleting an access key may not end sessions already started with it | Request new temporary credentials | `scheduler` |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | AWS IAM: delete the access key, then the IAM user it belongs to. Temporary sessions started with the key can outlive it by up to 36 hours, but not the user's permissions | Create a new IAM user that can only send mail (`ses:SendRawEmail`), with a new access key | `scheduler` |
+| `AWS_SESSION_TOKEN` | If it came from a role, AWS IAM, that role: revoke active sessions. If it came from an IAM user, delete the user as above | Request new temporary credentials | `scheduler` |
 | `SES_SMTP_USERNAME`, `SES_SMTP_PASSWORD` | AWS IAM: the username is an access key ID. Delete that key from its IAM user | Amazon SES, SMTP settings: create new SMTP credentials | `scheduler` |
 | `SMTP_USERNAME`, `SMTP_PASSWORD` | Your mail provider: change or delete the password | Create a new one there | `scheduler` |
 
@@ -133,7 +139,7 @@ With a leaked push URL, someone can hide a failure by reporting that all is well
 
 | Secret | Revoke the old one | Replace it | Recreate |
 | --- | --- | --- | --- |
-| `DEPLOY_SSH_KEY` | Delete its line from the deploy user's `~/.ssh/authorized_keys` | Make a new key and give it to Sekreton: see [Limit the key](DEPLOY.md#2-limit-the-key) | nothing |
+| `DEPLOY_SSH_KEY` | Delete its line from the deploy user's `~/.ssh/authorized_keys`, and from any other account that has it | Make a new key and give it to Sekreton: see [Limit the key](DEPLOY.md#2-limit-the-key) | nothing |
 | `DEPLOY_KNOWN_HOSTS` (the server's own SSH host keys) | `sudo rm /etc/ssh/ssh_host_*` | `sudo ssh-keygen -A`, restart SSH, then update the secret in Sekreton. Your own computers will warn once that the key changed | nothing |
 | Your own SSH keys that can sign in to the server | Delete their lines from `authorized_keys` here and on every other machine that trusts them | Make a new key on a computer you trust | nothing |
 | Any private key or token stored on the server, such as one for GitHub | Delete it at the provider | Only if the server really needs it: this app does not | nothing |
@@ -179,19 +185,29 @@ and be wary of calls or emails that quote those details.
 ## 4. Look for access left behind
 
 **If someone may have had root or Docker access, reinstall the server instead of searching
-it.** They could have hidden something these checks will not find. Follow
-[First install](DEPLOY.md#first-install) on a clean system, then [Restoring](DEPLOY.md#restoring)
-with a dump from before the break-in, and use only new secrets.
+it.** Docker access is as good as root, and they could have hidden something these checks will
+not find.
+
+1. **Copy what you need off the server first, because reinstalling wipes it:** the whole backup
+   folder (`backups`, or your `BACKUP_DIR`) with its `.txt` files, `schedules.toml`, your
+   settings from `.env`, and the `incident` folders again if you have added to them. Check on
+   the other computer that the dumps are there and are not empty.
+2. Install a clean system, then follow "On a new server" at the end of
+   [Restoring](DEPLOY.md#restoring), with a dump from before the break-in. Use only new secrets,
+   and type the settings into a fresh `.env` rather than copying the old file back.
+3. Carry on at step 5, leaving out what the restore has already done.
 
 Otherwise, check each of these. Anything you cannot explain counts as a break-in: save a copy
 in the `incident` folder, then reinstall.
 
 **Ways to sign in.** Every key should be one you know, and the deploy user's line must still
-start with `restrict,command=`:
+start with `restrict,command=`. The second command prints the SSH server's settings: look for
+an `AuthorizedKeysFile`, `AuthorizedKeysCommand`, `TrustedUserCAKeys` or `Match` line you did
+not write, because each can let in a key the first command does not show:
 
 ```sh
-sudo find / -xdev -name 'authorized_keys*' -exec ls -l {} + -exec cat {} +
-sudo ls -l /etc/ssh/sshd_config /etc/ssh/sshd_config.d
+sudo find / \( -path /proc -o -path /sys \) -prune -o -name 'authorized_keys*' -exec ls -l {} + -exec cat {} +
+sudo grep -rEv '^[[:space:]]*(#|$)' /etc/ssh/sshd_config /etc/ssh/sshd_config.d
 getent passwd | grep -v -e nologin -e /bin/false
 getent group sudo docker
 ```
@@ -202,7 +218,7 @@ only the user that runs it needs to be in the `linger` folder:
 ```sh
 sudo ls -la /etc/crontab /etc/cron.* /var/spool/cron/crontabs
 sudo systemctl list-timers --all
-sudo find /etc/systemd /root/.config/systemd /home/*/.config/systemd -newermt '60 days ago' -ls
+sudo sh -c 'find /etc/systemd /root/.config/systemd /home/*/.config/systemd -newermt "60 days ago" -ls'
 sudo ls /var/lib/systemd/linger
 ```
 
@@ -233,13 +249,16 @@ and in each provider account you changed in step 3.
 
 ## 5. Bring it back
 
-1. Install operating system updates.
-2. Reconnect the network and rejoin Tailscale with `sudo tailscale up`. Sign in with your own
-   account, not with a saved key.
-3. Run `tailscale ip -4`. The server is a new device, so its address may have changed. If so,
+1. Reconnect the network and install operating system updates.
+2. Rejoin Tailscale with `sudo tailscale up`. Sign in with your own account, not with a saved
+   key.
+3. Put the replacements from step 3 in `.env`, and
+   [change the database passwords](#changing-the-database-passwords) to match. A database made
+   by a reinstall already has the new ones.
+4. Run `tailscale ip -4`. The server is a new device, so its address may have changed. If so,
    update `DASHBOARD_BIND` and `DASHBOARD_HOSTNAMES` in `.env`, and `DEPLOY_HOST` and
    `DEPLOY_KNOWN_HOSTS` in Sekreton.
-4. Check that the release you are about to run is one you trust, then rebuild and recreate
+5. Check that the release you are about to run is one you trust, then rebuild and recreate
    everything. Leave out `web` if you do not use the dashboard:
 
    ```sh
@@ -251,9 +270,9 @@ and in each provider account you changed in step 3.
    scripts/check-compose-networks.sh
    ```
 
-5. Check that it works with the new secrets: sign in to the dashboard, look at
+6. Check that it works with the new secrets: sign in to the dashboard, look at
    `docker compose logs scheduler backup`, and start the Akahu timer again if you use it.
-6. Take a fresh backup with `docker compose run --rm backup --once`, and encrypt an off-site
+7. Take a fresh backup with `docker compose run --rm backup --once`, and encrypt an off-site
    copy with the new key.
-7. Write down what happened, what you replaced and when. For the next few weeks, watch for
+8. Write down what happened, what you replaced and when. For the next few weeks, watch for
    sign-ins you do not recognise at each provider.

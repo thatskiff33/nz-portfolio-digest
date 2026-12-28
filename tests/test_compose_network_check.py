@@ -24,8 +24,14 @@ HEALTHY = {
 # An empty answer stands for a container that is not running.
 DOCKER = """#!/bin/sh
 printf '%s\\n' "$*" >> "$LOG"
+# As Compose does, `run` prints the build log first when the image has not been built.
+case "$*" in
+  'compose build web') touch "$LOG.built" ;;
+  *' --entrypoint python web '*) [ -e "$LOG.built" ] || echo '#1 building' ;;
+esac
 answer() { if [ -n "$1" ]; then echo "$1"; else exit 1; fi; }
 case "$*" in
+  'compose build web') echo '#1 building' ;;
   'compose ps --quiet web') printf '%s' "$WEB_CONTAINER" ;;
   *' db sh -c '*' 127.0.0.1 5432') answer "$DB_SELF" ;;
   *' db sh -c '*) answer "$DB_INTERNET" ;;

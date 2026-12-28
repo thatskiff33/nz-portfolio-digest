@@ -1,6 +1,6 @@
 #!/bin/sh
 # Checks which containers can reach the internet, against docs/DEPLOY.md, "Container
-# networks". Run it on the server after an update; it changes nothing. CI runs it too.
+# networks". Run it on the server after an update; it restarts nothing. CI runs it too.
 # `db` must be running. It prints one line per check and exits non-zero if any fails.
 set -eu
 cd "$(dirname "$0")/.."
@@ -33,6 +33,11 @@ run_connects() {
 
 # The dashboard is optional. Without a running one, check a throwaway container instead.
 web_container=$(docker compose ps --quiet web)
+if [ -z "$web_container" ]; then
+    # Updates skip this image when the dashboard is off. Built by `run` instead, its build
+    # log would be mixed into the answer.
+    docker compose build web >&2
+fi
 web_connects() {
     if [ -n "$web_container" ]; then
         docker compose exec -T web python -c "$CONNECT" "$1" "$2" </dev/null || true

@@ -34,6 +34,7 @@ esac
         "docker": """
 printf '%s\n' "$*" >> "$LOG"
 case "$*" in
+  'compose up '*) cat >> "$LOG.answers" ;;
   'compose ps --all --quiet web') printf '%s' "$WEB_CONTAINER" ;;
   'compose exec -T db psql '*) echo invented-revision ;;
   'compose run --rm --entrypoint sh backup -c '*) cat > "$METADATA" ;;
@@ -66,7 +67,8 @@ def deploy(deployment, password=None, container="", fail=""):
     elsewhere.mkdir()
     result = subprocess.run(  # noqa: S603
         [str(script)],
-        stdin=subprocess.DEVNULL,
+        # Compose can ask whether to recreate a volume, and would accept a piped answer.
+        input="y\n",
         text=True,
         capture_output=True,
         cwd=elsewhere,
@@ -83,6 +85,8 @@ def deploy(deployment, password=None, container="", fail=""):
         },
     )
     assert not list(root.rglob("executed"))
+    answers = root / "log.answers"
+    assert not answers.exists() or answers.read_text() == ""
     assert "invented-secret" not in result.stdout + result.stderr
     assert (root / "schedules.toml").read_text() == "private schedule"
     if os.name != "nt":

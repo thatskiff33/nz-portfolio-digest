@@ -4,6 +4,8 @@
 # SSH_ORIGINAL_COMMAND, which whoever holds the key controls. See "Optional Sekreton
 # deployment action" in docs/DEPLOY.md.
 set -eu
+# Whoever holds the key controls this input too, so nothing below may read an answer from it.
+exec </dev/null
 cd "$(dirname "$0")/.."
 # One update at a time. The lock is released once this script, and anything it started, ends.
 exec 9<.

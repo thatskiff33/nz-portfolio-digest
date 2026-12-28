@@ -45,7 +45,10 @@ fi
         path = bin_dir / name
         path.write_text("#!/bin/sh\n" + body)
         path.chmod(0o755)
-    (tmp_path / "schedules.toml").write_text("private schedule")
+    schedule = tmp_path / "schedules.toml"
+    schedule.write_text("private schedule")
+    # As on the server, whatever umask the tests run under.
+    schedule.chmod(0o644)
     return tmp_path, bin_dir
 
 

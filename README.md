@@ -101,3 +101,4 @@ The tests **wipe** the database in `TEST_DATABASE_URL`, so never point it at rea
 safety net they refuse to run unless the database name contains `test`.
 
 How we work on this repo: [docs/WORKING-AGREEMENT.md](docs/WORKING-AGREEMENT.md).
+Reporting a vulnerability and how the repo is protected: [SECURITY.md](SECURITY.md).

@@ -78,7 +78,7 @@ user with sudo. Step 3 changes some of these files, so this is the only record o
   # authorized_keys files, the SSH server's settings, cron jobs and systemd timers.
   sudo sh -c '
     find / \( -path /proc -o -path /sys \) -prune -o -name "authorized_keys*" -print0 |
-      tar -czf - --exclude="ssh_host_*_key*" --null -T - \
+      tar -czf - --exclude="*ssh_host_*_key*" --null -T - \
         /etc/ssh /etc/crontab /etc/cron.* /var/spool/cron /etc/systemd \
         /root/.config/systemd /home/*/.config/systemd /var/lib/systemd/linger
   ' > ~/incident/access.tar.gz
@@ -88,7 +88,8 @@ user with sudo. Step 3 changes some of these files, so this is the only record o
 
 `Cannot stat` only means that this server does not have that file or folder. The last command
 must list your `authorized_keys` and `etc/ssh/sshd_config`. If it does not, do not start step 3.
-The server's own SSH host keys, and any renamed copies of them, are left out on purpose.
+The server's own SSH host keys are left out on purpose, and so are copies with `ssh_host_` in
+the name, such as `old_ssh_host_rsa_key`.
 
 Copy both `incident` folders to a USB stick or another computer, then keep them private: they
 can hold personal details. Never attach them to a GitHub issue.
@@ -235,7 +236,8 @@ not find.
 1. **Copy what you need off the server first, because reinstalling wipes it:** the whole backup
    folder (`backups`, or your `BACKUP_DIR`) with its `.txt` files, `schedules.toml`, your
    settings from `.env`, and the `incident` folders again if you have added to them. Check on
-   the other computer that the dumps are there and are not empty.
+   the other computer that the dumps are there and complete: `sha256sum <file>` must print the
+   same code for each dump on both computers (`shasum -a 256` on a Mac).
 2. Install a clean system, then follow "On a new server" at the end of
    [Restoring](DEPLOY.md#restoring), with a dump from before the break-in. Use only new secrets,
    and type the settings into a fresh `.env` rather than copying the old file back. Add only your

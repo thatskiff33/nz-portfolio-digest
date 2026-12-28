@@ -365,6 +365,7 @@ def test_rollback_returns_to_the_old_release_and_its_data(failed_update):
     assert "built the new release" not in log
     assert git(root, "rev-parse", "HEAD") == old
     assert_schedule_kept(root)
+    assert not list((root / "home").glob("schedules.toml*")), "step 15 removes both saved copies"
     changes = [
         "compose stop scheduler web backup",
         "compose build migrate scheduler web",
@@ -413,7 +414,58 @@ def test_rollback_changes_nothing_when_the_checkout_is_refused(failed_update):
     assert "old release ready" in guide_steps(ROLLBACK)[checkout]
 
 
-@pytest.mark.parametrize("heading", [ROLLBACK, "Restoring"])
+def test_rollback_keeps_the_current_schedule_when_the_saved_copy_is_out_of_date(failed_update):
+    deployment, _, _ = failed_update
+    root = deployment[0]
+    checkout = step_with("git checkout", ROLLBACK)
+    steps = [filled_in(step) for step in guide_steps(ROLLBACK)[: checkout + 1]]
+    follow(deployment, [])
+    (root / "home/schedules.toml.private").write_text("an older copy")
+    # The second time is after a lost terminal, when the checkout no longer holds the good one.
+    for _ in range(2):
+        result, _ = follow(deployment, steps)
+        assert "old release ready" in result.stdout
+        kept = root / "home/schedules.toml.before-rollback"
+        assert kept.read_text() == "private schedule"
+        assert kept.stat().st_mode & 0o777 == 0o600
+
+
+def test_the_whole_backup_is_read_before_the_database_is_emptied():
+    """`pg_restore --list` reads only the start of a file, so it accepts one that was cut short."""
+    steps = guide_steps(ROLLBACK)
+    reset = step_with("DROP SCHEMA", ROLLBACK)
+    assert 'pg_restore -f /dev/null < "$dump" && echo "backup can be read"' in steps[reset - 1]
+    for name in ("DEPLOY.md", "INCIDENT.md"):
+        assert "--list <" not in commands_in((ROOT / "docs" / name).read_text())
+
+
+def test_testing_a_restore_returns_the_server_to_where_it_was(failed_update):
+    deployment, old, new = failed_update
+    root = deployment[0]
+    text = guide_section("Test a restore")
+    assert "steps 6 and 7 of the [rollback]" in text
+    assert "do steps 5, 8, 9 and 13 to 15 of the rollback" in text
+    rollback = [filled_in(step) for step in guide_steps(ROLLBACK)]
+    blocks = re.findall(r"^```sh\n.*?^```$", text, re.M | re.S)
+    note, test, back = (
+        filled_in(commands_in(block)).replace("<matching-release-commit>", old)
+        for block in blocks[1:]
+    )
+    result, log = follow(deployment, [note, *rollback[5:7], test, "git rev-parse HEAD"])
+    assert "to get back: main" in result.stdout and "old release ready" in result.stdout
+    assert result.stdout.splitlines()[-1] == old
+    assert "built the old release" in log and "built the new release" not in log
+    resume = [rollback[n - 1] for n in (5, 8, 9, 13, 14, 15)]
+    result, log = follow(deployment, ["original=main", back, *resume], container="stopped-web")
+    assert "back where it was" in result.stdout
+    assert git(root, "branch", "--show-current") == "main"
+    assert git(root, "rev-parse", "HEAD") == new
+    assert "built the new release" in log
+    assert "compose up -d --no-deps db backup scheduler web" in log
+    assert_schedule_kept(root)
+
+
+@pytest.mark.parametrize("heading", [ROLLBACK, "Restoring", "Test a restore"])
 def test_rollback_and_restore_reset_the_database_in_a_block_of_their_own(heading):
     blocks = re.findall(r"^ *```sh\n(.*?)^ *```$", guide_section(heading), re.M | re.S)
     resets = [block for block in blocks if "DROP SCHEMA" in block]
@@ -430,7 +482,8 @@ def test_updating_again_after_a_rollback_records_the_old_release(failed_update):
     follow(deployment, [filled_in(step) for step in guide_steps(ROLLBACK)])
     first = first_update_steps()
     text = guide_section(UPDATE_AGAIN)
-    assert "do steps 3 to 10 " in text and "at step 11" in text
+    assert re.search(r"run\s+`cd ~/portfolio-digest`.*do\s+steps\s+3\s+to\s+10 ", text, re.S)
+    assert "at step 11" in text
     result, _ = follow(deployment, [*first[2:10], *guide_steps(UPDATE_AGAIN), first[10]])
     assert "back on main" in result.stdout, result.stderr
     assert (root / "metadata").read_text().splitlines() == [old, "invented-revision"]

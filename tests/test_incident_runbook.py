@@ -52,7 +52,7 @@ def test_evidence_is_saved_before_the_files_it_covers_are_changed():
     ):
         assert source in save, source
     # The server's private keys must not end up in the folder that gets copied around.
-    assert '--exclude="ssh_host_*_key*"' in save
+    assert '--exclude="*ssh_host_*_key*"' in save
 
 
 def test_owner_cannot_be_locked_out_by_following_the_steps():

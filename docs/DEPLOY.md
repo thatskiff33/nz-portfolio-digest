@@ -692,8 +692,10 @@ database, which may not match the backup.
 
     You should see the newest files first. The notes end in `.release.txt` if you did the first
     update by hand, or are called `pre-update-<time>.txt` if you ran the script. If you tried
-    the update more than once, use the files from the first try: later ones may describe the
-    release that failed.
+    the update more than once, use the files from the first try since the app last ran
+    properly: later ones may describe the release that failed. If you have rolled back before,
+    that means the first try after that rollback. Files from before it are too old, and would
+    lose everything added since.
 
 4. **Set the release and the backup to go back to.** Put the two real file names in the first
    two lines before pasting this.
@@ -729,14 +731,17 @@ database, which may not match the backup.
     cmp schedules.toml ~/schedules.toml.private
     ```
 
-    You should see nothing, or `No such file or directory`. If it says the files differ, look at
-    both. If `schedules.toml` has your settings and the saved copy is out of date, delete that
-    copy with `rm ~/schedules.toml.private`. If you lost the terminal during step 7, the saved
-    copy is the right one: leave it.
+    You should see nothing, or `No such file or directory`. If it says the files differ, **do not
+    go on until you have looked at both and chosen one,** because step 7 uses the saved copy. If
+    `schedules.toml` has your settings and the saved copy is out of date, delete that copy with
+    `rm ~/schedules.toml.private`. If you lost the terminal during step 7, the saved copy is the
+    right one: leave it.
 
-7. **Go back to the old release, keeping your schedule.**
+7. **Go back to the old release, keeping your schedule.** The first line keeps a second copy of
+   the schedule as it was before this step. Running the step again does not replace that copy.
 
     ```sh
+    test -e ~/schedules.toml.before-rollback || (umask 077; cp schedules.toml ~/schedules.toml.before-rollback)
     test -e ~/schedules.toml.private || (umask 077; cp schedules.toml ~/schedules.toml.private)
     git restore schedules.toml && git checkout "$previous_release" && echo "old release ready"
     cp ~/schedules.toml.private schedules.toml && chmod 0644 schedules.toml
@@ -770,10 +775,11 @@ database, which may not match the backup.
     after `now:`, stop and read the error, unless you have already done step 11: then the
     database is empty, so go on to step 10.
 
-10. **Check that the backup can be read,** before anything is deleted.
+10. **Check that the whole backup can be read,** before anything is deleted. Do not use
+    `pg_restore --list` for this: it reads only the start, so it accepts a file that was cut short.
 
     ```sh
-    docker compose exec -T db pg_restore --list < "$dump" > /dev/null && echo "backup can be read"
+    docker compose exec -T db pg_restore -f /dev/null < "$dump" && echo "backup can be read"
     ```
 
     You should see `backup can be read`. **If you do not, stop. Do not do step 11.**
@@ -801,8 +807,9 @@ database, which may not match the backup.
       -d portfolio < "$dump" && echo "backup restored"
     ```
 
-    You should see `backup restored`. If not, the database is still empty, because a failed
-    restore leaves nothing behind. Fix the cause and run this step again.
+    You should see `backup restored`. If it says `already exists`, the backup is already back: go
+    to step 13. After any other error the database is still empty, because a failed restore leaves
+    nothing behind. Fix the cause and run this step again.
 
 13. **Check the database with the old release.**
 
@@ -811,7 +818,7 @@ database, which may not match the backup.
     ```
 
     You should see a last line starting with `OK: portfolio-digest`. **If you do not, stop. Do
-    not do step 14.**
+    not do step 14.** Ignore its advice to run `migrate`, and go back to step 9.
 
 14. **Start everything, only if step 13 ended with `OK`.**
 
@@ -825,11 +832,12 @@ database, which may not match the backup.
     `db`, `backup`, `scheduler` and, if you use it, `web`. If the old release is from before
     [separate networks](#container-networks), all the services share one network again.
 
-15. **Finish off.** Delete the saved schedule once `schedules.toml` is how you want it, and start
-    the Akahu timer again if you stopped it in step 1.
+15. **Finish off.** Delete both saved schedules once `schedules.toml` is how you want it, and start
+    the Akahu timer again if you stopped it in step 1. If your settings are missing from
+    `schedules.toml`, look in `~/schedules.toml.before-rollback` before you delete it.
 
     ```sh
-    rm ~/schedules.toml.private
+    rm ~/schedules.toml.private ~/schedules.toml.before-rollback
     systemctl --user start portfolio-digest-akahu.timer    # only if you use it
     ```
 
@@ -841,10 +849,11 @@ database, which may not match the backup.
 After a rollback the server is on the old release and not on `main`, so `scripts/server-update.sh`
 is missing or stops without doing anything, and step 2 of the
 [first update](#first-update-to-separate-networks) shows a blank where it should say `main`. Wait
-until the cause of the failure is fixed on `main`. Then, whether or not the server already has
-separate networks, do steps 3 to 10 of the first update by hand. Do them before anything below, so
-that step 6 records the old release, which is the one to come back to if this update fails too.
-Stay in the same terminal, then:
+until the cause of the failure is fixed on `main`. Then open a terminal, run
+`cd ~/portfolio-digest` and, whether or not the server already has separate networks, do steps 3
+to 10 of the first update by hand. Do them before anything below, so that step 6 records the old
+release, which is the one to come back to if this update fails too. Stay in the same terminal,
+then:
 
 1. **Go back to `main`, keeping your schedule.**
 
@@ -923,12 +932,24 @@ Select the release recorded with the dump and verify that its Alembic head match
 restored revision. If metadata is missing, use the isolated restore's `alembic_version`
 and release history to identify a compatible release; never infer it from the filename.
 Use a separate maintenance window for checking out that release, with scheduler, web,
-backup and any Akahu timer stopped and the private schedule preserved. Rebuild `migrate`,
-then run health against only the scratch database. This override reuses the private
-container credentials without putting a password in arguments or output:
+backup and any Akahu timer stopped. First note where the server is now, and set the release
+to test:
 
 ```sh
-git checkout <matching-release-commit>
+original=$(git branch --show-current)
+original=${original:-$(git rev-parse HEAD)}
+previous_release=<matching-release-commit>
+echo "to get back: $original"
+```
+
+You should see `main`, or a long code if the server was rolled back. Write it down. Then do
+steps 6 and 7 of the [rollback](#failed-migration-rollback), which keep your private schedule.
+**Go on only if you see `old release ready`.**
+
+Rebuild `migrate`, then run health against only the scratch database. This override reuses the
+private container credentials without putting a password in arguments or output:
+
+```sh
 docker compose build migrate
 docker compose up -d --no-deps --wait db         # on that release's network
 docker compose run --rm --entrypoint python migrate -c '
@@ -944,9 +965,20 @@ docker compose exec -T db psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
 ```
 
 Do not migrate the scratch database before health: that would conceal a release mismatch.
-Return to the original release, rebuild its images and run the same `up` command for `db`
-before resuming services. If any step fails, inspect it and remove the scratch database once
-finished. Leave production writers stopped until their own release and health are verified.
+If any step fails, inspect it and remove the scratch database once finished.
+
+Then go back to where the server was. If you lost the terminal, first run
+`cd ~/portfolio-digest`, and type `original=` followed by what you wrote down:
+
+```sh
+git restore schedules.toml && git checkout "$original" && echo "back where it was"
+cp ~/schedules.toml.private schedules.toml && chmod 0644 schedules.toml
+```
+
+**Go on only if you see `back where it was`.** Then do steps 5, 8, 9 and 13 to 15 of the rollback,
+which rebuild, check and start the release now checked out. In step 9 you only need
+`database ready`: ignore the codes, and go to step 13. Leave production writers stopped until
+step 13 ends with `OK`.
 
 ## Restoring
 
@@ -978,10 +1010,13 @@ rights.
 
 On a new server, follow [First install](#first-install) only through creating `.env`
 and the backup folder. Copy the private schedule and dump securely. Set the dashboard
-password only if needed. Then do steps 3 to 15 with the differences above. In step 5, type
-`web_enabled=true` if you use the dashboard, because there is no container to find yet. Do not
-create a new schema with `migrate` before or after restoring. Leave services stopped if the
-restore or the health check fails.
+password only if needed. Leave `DASHBOARD_BIND=127.0.0.1` until Tailscale is running on the new
+server: with an address the server does not have yet, `web` fails and `backup` never starts.
+Then do steps 3 to 15 with the differences above. In step 5, type `web_enabled=true` if you use
+the dashboard, because there is no container to find yet. If you use the Akahu timer,
+[install it](AKAHU.md#nightly-run-and-monitoring) after step 14, because step 15 can only start a
+timer that is installed. Do not create a new schema with `migrate` before or after restoring.
+Leave services stopped if the restore or the health check fails.
 
 ## Notes
 

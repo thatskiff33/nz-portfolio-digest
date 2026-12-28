@@ -25,20 +25,20 @@ try:
 except OSError:
     print("blocked")
 '
+# From a throwaway container of the service named first.
+run_connects() {
+    docker compose run --rm -T --no-deps --entrypoint python "$1" \
+        -c "$CONNECT" "$2" "$3" </dev/null || true
+}
+
 # The dashboard is optional. Without a running one, check a throwaway container instead.
 web_container=$(docker compose ps --quiet web)
 web_connects() {
     if [ -n "$web_container" ]; then
         docker compose exec -T web python -c "$CONNECT" "$1" "$2" </dev/null || true
     else
-        docker compose run --rm -T --no-deps --entrypoint python web \
-            -c "$CONNECT" "$1" "$2" </dev/null || true
+        run_connects web "$1" "$2"
     fi
-}
-
-migrate_connects() {
-    docker compose run --rm -T --no-deps --entrypoint python migrate \
-        -c "$CONNECT" "$1" "$2" </dev/null || true
 }
 
 failed=0
@@ -55,7 +55,7 @@ expect() {
 # The first and third lines show that the test itself works, so that "blocked" means blocked.
 expect "db to its own port" open "$(db_connects 127.0.0.1 5432)"
 expect "db to the internet" blocked "$(db_connects "$PUBLIC_HOST" "$PUBLIC_PORT")"
-expect "migrate to the internet" open "$(migrate_connects "$PUBLIC_HOST" "$PUBLIC_PORT")"
+expect "migrate to the internet" open "$(run_connects migrate "$PUBLIC_HOST" "$PUBLIC_PORT")"
 expect "web to the database" open "$(web_connects db 5432)"
 expect "web to the internet" blocked "$(web_connects "$PUBLIC_HOST" "$PUBLIC_PORT")"
 exit "$failed"

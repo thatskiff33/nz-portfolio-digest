@@ -3,8 +3,7 @@
 import re
 from pathlib import Path
 
-import yaml
-from conftest import UniqueKeySafeLoader
+from conftest import load_compose
 
 ROOT = Path(__file__).resolve().parents[1]
 SECRET = re.compile(r"PASSWORD|TOKEN|SECRET|KEY|PUSH_URL|NTFY_URL|PUSHOVER_USER|CLIENT_ID")
@@ -13,12 +12,8 @@ DEPLOY_SECRETS = {"DEPLOY_SSH_KEY", "DEPLOY_KNOWN_HOSTS"}
 
 
 def services_holding_each_secret():
-    compose = yaml.load(
-        (ROOT / "compose.yaml").read_text(),
-        Loader=UniqueKeySafeLoader,  # noqa: S506 - SafeLoader subclass
-    )
     holders = {name: set() for name in DEPLOY_SECRETS}
-    for service, settings in compose["services"].items():
+    for service, settings in load_compose()["services"].items():
         for name in re.findall(r"\$\{([A-Z0-9_]+)", str(settings)):
             if SECRET.search(name):
                 holders.setdefault(name, set())

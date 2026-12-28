@@ -6,6 +6,7 @@ at real data. As a safety net, the tests refuse to run unless the database name 
 """
 
 import os
+from pathlib import Path
 
 import pytest
 import yaml
@@ -34,6 +35,13 @@ class UniqueKeySafeLoader(yaml.SafeLoader):
                 )
             keys.add(key)
         return super().construct_mapping(node, deep=deep)
+
+
+def load_compose() -> dict:
+    return yaml.load(
+        (Path(__file__).resolve().parents[1] / "compose.yaml").read_text(),
+        Loader=UniqueKeySafeLoader,  # noqa: S506 - SafeLoader subclass
+    )
 
 
 def _reset_schema(engine: Engine) -> None:

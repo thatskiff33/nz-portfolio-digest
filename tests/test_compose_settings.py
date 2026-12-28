@@ -5,20 +5,13 @@ from pathlib import Path
 
 import pytest
 import yaml
-from conftest import UniqueKeySafeLoader
+from conftest import UniqueKeySafeLoader, load_compose
 
 from portfolio_digest.alerts import PushSettings
 from portfolio_digest.config import GmailSettings, Settings
 from portfolio_digest.mailers import MailSettings
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def load_compose():
-    return yaml.load(
-        (ROOT / "compose.yaml").read_text(),
-        Loader=UniqueKeySafeLoader,  # noqa: S506 - SafeLoader subclass
-    )
 
 
 @pytest.mark.parametrize(

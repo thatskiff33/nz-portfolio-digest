@@ -232,13 +232,13 @@ def test_deploy_refuses_an_ambiguous_host_or_user(tmp_path, overrides):
     assert arguments is None
 
 
-def test_deploy_shellcheck():
+def test_shell_scripts_pass_shellcheck():
     shellcheck = shutil.which("shellcheck")
     if shellcheck is None:
         pytest.skip("shellcheck is installed by the verification environment")
-    scripts = ["deploy.sh", "server-update.sh", "check-compose-networks.sh"]
+    scripts = [*SCRIPTS.glob("*.sh"), *SCRIPTS.glob("db-init/*.sh")]
     result = subprocess.run(  # noqa: S603
-        [shellcheck, *(str(SCRIPTS / name) for name in scripts)],
+        [shellcheck, *map(str, scripts)],
         text=True,
         capture_output=True,
         timeout=20,

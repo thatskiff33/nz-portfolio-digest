@@ -34,3 +34,31 @@ def test_rotation_table_names_every_secret_and_the_services_to_recreate():
     expected = services_holding_each_secret()
     assert "APP_DB_PASSWORD" in expected
     assert {name: documented.get(name) for name in expected} == expected
+
+
+def test_evidence_is_saved_before_the_files_it_covers_are_changed():
+    runbook = (ROOT / "docs/INCIDENT.md").read_text()
+    save = runbook.split("\n## 2. ")[1].split("\n## 3. ")[0]
+    for source in (
+        '-name "authorized_keys*"',
+        "/etc/ssh ",
+        "/etc/crontab",
+        "/etc/cron.*",
+        "/var/spool/cron",
+        "/etc/systemd",
+        "/home/*/.config/systemd",
+        "systemctl --user list-timers",
+        "sudo systemctl list-timers",
+    ):
+        assert source in save, source
+    # The server's private keys must not end up in the folder that gets copied around.
+    assert '--exclude="ssh_host_*_key"' in save
+
+
+def test_owner_cannot_be_locked_out_by_following_the_steps():
+    runbook = (ROOT / "docs/INCIDENT.md").read_text()
+    cut_off = runbook.split("\n## 1. ")[1].split("\n## 2. ")[0]
+    assert cut_off.index("keyboard and screen") < cut_off.index("Unplug its network cable")
+    own_key = runbook.split("\n### Changing your own SSH key\n")[1].split("\n### ")[0]
+    order = [own_key.index(text) for text in ("ssh-keygen", ".pub`", "ssh -o", "delete the old")]
+    assert order == sorted(order)

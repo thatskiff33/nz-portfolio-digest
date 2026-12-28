@@ -1,13 +1,16 @@
-"""Exercise both halves of a deployment with stand-in SSH, Git and Compose commands."""
+"""Exercise both halves of a deployment, and the first update by hand, with stand-in commands."""
 
 import os
+import re
 import shutil
 import subprocess
+import textwrap
 from pathlib import Path
 
 import pytest
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
 SH = shutil.which("sh")
 pytestmark = [
     pytest.mark.posix,
@@ -43,7 +46,7 @@ if [ -n "$FAIL" ]; then
   case "$*" in *"$FAIL"*) exit 1 ;; esac
 fi
 """,
-        "systemctl": "exit 0\n",
+        "systemctl": """printf 'systemctl %s\n' "$*" >> "$LOG"\n""",
     }.items():
         path = bin_dir / name
         path.write_text("#!/bin/sh\n" + body)
@@ -181,6 +184,153 @@ def test_second_update_does_nothing_while_one_is_running(deployment):
     assert result.returncode != 0
     assert "already running" in result.stderr
     assert log == []
+
+
+def first_update_steps():
+    """The commands of each numbered step of "First update" in docs/DEPLOY.md."""
+    guide = (ROOT / "docs/DEPLOY.md").read_text()
+    section = guide.split("### First update to separate networks\n")[1].split("\n### ")[0]
+    steps = re.split(r"^(\d+)\. ", section, flags=re.MULTILINE)[1:]
+    assert steps[::2] == [str(n) for n in range(1, len(steps) // 2 + 1)]
+    return [
+        "".join(map(textwrap.dedent, re.findall(r"^ +```sh\n(.*?)^ +```$", step, re.M | re.S)))
+        for step in steps[1::2]
+    ]
+
+
+def step_with(command):
+    (number,) = (n for n, step in enumerate(first_update_steps()) if command in step)
+    return number
+
+
+def follow(deployment, steps, container="", fail=""):
+    """Paste steps into one shell, as the owner would, in a home folder holding the checkout."""
+    root, bin_dir = deployment
+    home = root / "home"
+    if not home.exists():
+        home.mkdir()
+        (home / "portfolio-digest").symlink_to(root)
+        (root / "scripts").mkdir()
+        for name in ("server-update.sh", "check-compose-networks.sh"):
+            shutil.copy(SCRIPTS / name, root / "scripts" / name)
+    log = root / "log"
+    log.unlink(missing_ok=True)
+    result = subprocess.run(  # noqa: S603
+        [SH, "-c", "\n".join(["cd ~/portfolio-digest", *steps])],
+        stdin=subprocess.DEVNULL,
+        text=True,
+        capture_output=True,
+        umask=0o077,
+        timeout=20,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(home),
+            "LOG": str(log),
+            "METADATA": str(root / "metadata"),
+            "WEB_CONTAINER": container,
+            "FAIL": fail,
+        },
+    )
+    return result, log.read_text().splitlines() if log.exists() else []
+
+
+@pytest.mark.parametrize("container", ["", "running-web"])
+def test_first_update_by_hand_does_what_the_script_does(deployment, container):
+    _, by_hand = follow(deployment, first_update_steps(), container=container)
+    shutil.rmtree(deployment[0] / "home")
+    shutil.rmtree(deployment[0] / "scripts")
+    (deployment[0] / "log").unlink()
+    result, by_script = deploy(deployment, container=container)
+    assert result.returncode == 0, result.stderr
+
+    def changes(log):
+        starts = ("git restore", "git pull", "compose build", "compose stop", "compose up")
+        starts += ("compose run --rm migrate", "compose run --rm backup")
+        # The network check, which only the guide runs, uses a throwaway dashboard container.
+        return [line for line in log if line.startswith(starts) and line != "compose build web"]
+
+    assert changes(by_hand) == changes(by_script)
+
+
+@pytest.mark.parametrize("fail", ["", "git-pull"])
+def test_first_update_keeps_the_private_schedule(deployment, fail):
+    root = deployment[0]
+    save, fetch = step_with("cp schedules.toml ~/"), step_with("git restore schedules.toml")
+    assert fetch == save + 1
+    steps = first_update_steps()
+    result, log = follow(deployment, steps[save : fetch + 1], fail=fail)
+    assert "schedule saved" in result.stdout
+    assert "git restore schedules.toml" in log and "git pull --ff-only origin main" in log
+    assert (root / "schedules.toml").read_text() == "private schedule"
+    assert (root / "schedules.toml").stat().st_mode & 0o777 == 0o644
+    assert (root / "home/schedules.toml.private").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("saved", [None, "an older copy"])
+def test_first_update_leaves_an_unsaved_schedule_alone(deployment, saved):
+    root = deployment[0]
+    save, fetch = step_with("cp schedules.toml ~/"), step_with("git restore schedules.toml")
+    steps = first_update_steps()
+    follow(deployment, [])
+    if saved:
+        (root / "home/schedules.toml.private").write_text(saved)
+    # With no saved copy, the owner skipped straight to the next step.
+    result, log = follow(deployment, steps[save : fetch + 1] if saved else [steps[fetch]])
+    assert "schedule saved" not in result.stdout
+    assert log == ["git diff --stat"]
+    assert (root / "schedules.toml").read_text() == "private schedule"
+
+
+@pytest.mark.parametrize("failure", ["compose run --rm migrate", "compose run --rm migrate health"])
+def test_first_update_step_that_migrates_cannot_start_services(deployment, failure):
+    step = first_update_steps()[step_with("migrate health")]
+    result, log = follow(deployment, [step], container="running-web", fail=failure)
+    assert result.returncode != 0
+    assert log[0] == "compose run --rm migrate"
+    assert all(line.startswith("compose run --rm migrate") for line in log)
+
+
+def test_no_guide_block_starts_services_after_a_database_change():
+    """Pasting one block must never carry on to start the app after a failure in it."""
+    guides = "".join((ROOT / "docs" / name).read_text() for name in ("DEPLOY.md", "INCIDENT.md"))
+    blocks = re.findall(r"^ *```sh\n(.*?)^ *```$", guides, re.M | re.S)
+    risky = [block for block in blocks if "migrate health" in block]
+    assert len(risky) >= 4
+    for block in risky:
+        assert not re.search(r"compose up .*(\$@|scheduler)", block), block
+
+
+def test_first_update_runs_its_steps_in_a_safe_order():
+    ordered = [
+        "docker version",
+        "stop portfolio-digest-akahu.timer",
+        "disable --now portfolio-digest-year-end.timer",
+        "backup --once",
+        "release.txt",
+        "web_enabled=false",
+        "git restore schedules.toml",
+        "docker compose stop",
+        "--wait db",
+        "migrate health",
+        'docker compose up -d --no-deps "$@"',
+        "scripts/check-compose-networks.sh",
+        "start portfolio-digest-akahu.timer",
+        "docker compose rm -f migrate && docker network rm portfolio-digest_default",
+    ]
+    positions = [step_with(command) for command in ordered]
+    assert positions == sorted(set(positions))
+    assert positions[0] == 0
+
+
+def test_first_update_matches_the_files_it_describes():
+    steps = first_update_steps()
+    detection = steps[step_with("web_enabled=false")].split("echo ")[0]
+    assert detection in (SCRIPTS / "server-update.sh").read_text()
+    assert (ROOT / "deploy/systemd/portfolio-digest-akahu.timer").exists()
+    assert "\nname: portfolio-digest\n" in (ROOT / "compose.yaml").read_text()
+    checks = re.findall(r"^expect ", (SCRIPTS / "check-compose-networks.sh").read_text(), re.M)
+    assert len(checks) == 5, "docs/DEPLOY.md tells the owner to look for five lines"
 
 
 def run_deploy_script(tmp_path, **overrides):

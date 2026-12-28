@@ -8,6 +8,7 @@ set -eu
 exec </dev/null
 cd "$(dirname "$0")/.."
 # One update at a time. The lock is released once this script, and anything it started, ends.
+# Commands typed by hand do not take it, so updates by hand should run this script too.
 exec 9<.
 if ! flock -n 9; then
     echo "server-update: another update is already running" >&2

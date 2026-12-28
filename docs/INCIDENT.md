@@ -22,15 +22,19 @@ In the commands, replace anything in `<angle brackets>`. If you have set up the
 
 ## 1. Cut the server off
 
-1. **Make sure you can still get in** once Tailscale is gone: a keyboard and screen, or SSH
-   from your home network.
+1. **Connect a keyboard and screen to the server and sign in there**, with your account's
+   password. Do not go on until that works. SSH over Tailscale stops at the next step, and SSH
+   from your home network stops once the server is unplugged. Leave both connected until step 5
+   says you can take them away.
 2. **Remove it from Tailscale.** In the [admin console](https://login.tailscale.com/admin/machines),
    open Machines, then the server's menu, and choose Remove. This revokes its node key, so a
    copy of the key is useless too.
 3. **Unplug its network cable, or turn off its Wi-Fi, if someone may still be in.** Leaving
    Tailscale does not stop the server reaching the internet, or your home network reaching it.
 4. **Stop the app**, and first the nightly Akahu timer, which would start the database again.
-   Use `stop`, not `down`: `down` deletes the containers and their logs.
+   Use `stop`, not `down`: `down` deletes the containers and their logs. Stopping does clear
+   each app container's `/tmp`, which is held in memory, so anything left there is lost. Cutting
+   the server off matters more.
 
    ```sh
    systemctl --user disable --now portfolio-digest-akahu.timer    # only if installed
@@ -56,10 +60,12 @@ the providers ([step 3](#3-replace-every-secret)) from another computer, mail ac
   docker images --digests > ~/incident/images.txt
   git log -5 > ~/incident/release.txt
   git status --ignored >> ~/incident/release.txt
+  systemctl --user list-timers --all > ~/incident/user-timers.txt
 )
 ```
 
-Then the system's own logs, as a user with sudo:
+Then the system's own logs, and everything that lets someone sign in or runs by itself, as a
+user with sudo. Step 3 changes some of these files, so this is the only record of how they were:
 
 ```sh
 (
@@ -68,8 +74,21 @@ Then the system's own logs, as a user with sudo:
   sudo journalctl --since "60 days ago" > ~/incident/journal.log
   sudo journalctl -t sshd -t sshd-session > ~/incident/ssh.log
   sudo cat /var/log/auth.log > ~/incident/auth.log # older systems only
+  sudo systemctl list-timers --all > ~/incident/system-timers.txt
+  # authorized_keys files, the SSH server's settings, cron jobs and systemd timers.
+  sudo sh -c '
+    find / \( -path /proc -o -path /sys \) -prune -o -name "authorized_keys*" -print0 |
+      tar -czf - --exclude="ssh_host_*_key" --null -T - \
+        /etc/ssh /etc/crontab /etc/cron.* /var/spool/cron /etc/systemd \
+        /root/.config/systemd /home/*/.config/systemd /var/lib/systemd/linger
+  ' > ~/incident/access.tar.gz
+  tar -tzf ~/incident/access.tar.gz | grep -e authorized_keys -e sshd_config
 )
 ```
+
+`Cannot stat` only means that this server does not have that file or folder. The last command
+must list your `authorized_keys` and `etc/ssh/sshd_config`. If it does not, do not start step 3.
+The server's private SSH host keys are left out of the copy on purpose.
 
 Copy both `incident` folders to a USB stick or another computer, then keep them private: they
 can hold personal details. Never attach them to a GitHub issue.
@@ -81,7 +100,8 @@ you, because that is what locks the attacker out.
 
 **If you are working through all five steps, do not put any replacement on the server yet.**
 Anything left behind on it could read the new `.env`. Keep the replacements in your password
-manager until step 5, after you have searched or reinstalled the server.
+manager until step 5, after you have searched or reinstalled the server. The one exception is
+[your own SSH key](#changing-your-own-ssh-key), whose public half is not a secret.
 
 Use only the rows for services you have set up. If you are replacing one secret by itself, put
 the replacement in `.env` and recreate the services in the last column:
@@ -139,9 +159,9 @@ With a leaked push URL, someone can hide a failure by reporting that all is well
 
 | Secret | Revoke the old one | Replace it | Recreate |
 | --- | --- | --- | --- |
-| `DEPLOY_SSH_KEY` | Delete its line from the deploy user's `~/.ssh/authorized_keys`, and from any other account that has it | Make a new key and give it to Sekreton: see [Limit the key](DEPLOY.md#2-limit-the-key) | nothing |
+| `DEPLOY_SSH_KEY` | Delete its line from the deploy user's `~/.ssh/authorized_keys`, and from any other account that has it | Only if you use the [deployment action](DEPLOY.md#optional-sekreton-deployment-action): make a new key and give it to Sekreton, as in [Limit the key](DEPLOY.md#2-limit-the-key) | nothing |
 | `DEPLOY_KNOWN_HOSTS` (the server's own SSH host keys) | `sudo rm /etc/ssh/ssh_host_*` | `sudo ssh-keygen -A`, restart SSH, then update the secret in Sekreton. Your own computers will warn once that the key changed | nothing |
-| Your own SSH keys that can sign in to the server | Delete their lines from `authorized_keys` here and on every other machine that trusts them | Make a new key on a computer you trust | nothing |
+| Your own SSH keys that can sign in to the server | **Not until the new key works:** see [below](#changing-your-own-ssh-key). Then delete their lines from `authorized_keys` here and on every other machine that trusts them | Make a new key on a computer you trust, then add and test it first | nothing |
 | Any private key or token stored on the server, such as one for GitHub | Delete it at the provider | Only if the server really needs it: this app does not | nothing |
 | Off-site backup decryption key | It cannot be revoked. Old copies can always be read with the old key, so delete them from the off-site store once new ones exist | Make a new key away from the server, then encrypt fresh copies with it: see [Encrypted off-site copies](DEPLOY.md#encrypted-off-site-copies) | nothing |
 | Login for the off-site backup store | The storage provider: delete the key or change the password | Create a new one that can add files but not delete them, if the provider allows it | nothing |
@@ -152,6 +172,27 @@ unless it leaked some other way.
 
 The `.key` file in the `scheduler-state` volume only disguises report recipients' addresses,
 which are also in `.env`. Leave it alone: the scheduler will not start without it.
+
+### Changing your own SSH key
+
+Add and test the new key before deleting the old one, or you can lock yourself out. Do this even
+if you are working through all five steps: only the public half goes on the server, and that is
+not a secret.
+
+1. On a computer you trust, make the key: `ssh-keygen -t ed25519 -f ~/.ssh/<new-key>`.
+2. At the server's keyboard, add the contents of `<new-key>.pub` to your own
+   `~/.ssh/authorized_keys` as a new line. A USB stick saves typing it. Delete nothing yet.
+3. From that computer, test that the new key signs in by itself:
+
+   ```sh
+   ssh -o IdentitiesOnly=yes -o PasswordAuthentication=no -i ~/.ssh/<new-key> <you>@<server's home network address>
+   ```
+
+4. Only once that has signed in, delete the old keys' lines.
+
+**If the server is unplugged, you cannot test yet.** Do 1 and 2 now, leave the old lines in place,
+and do 3 and 4 as soon as you reconnect it in [step 5](#5-bring-it-back). The old keys are no use
+to anyone while it is unplugged.
 
 ### Changing the database passwords
 
@@ -194,16 +235,18 @@ not find.
    the other computer that the dumps are there and are not empty.
 2. Install a clean system, then follow "On a new server" at the end of
    [Restoring](DEPLOY.md#restoring), with a dump from before the break-in. Use only new secrets,
-   and type the settings into a fresh `.env` rather than copying the old file back.
+   and type the settings into a fresh `.env` rather than copying the old file back. Add only your
+   new public SSH key.
 3. Carry on at step 5, leaving out what the restore has already done.
 
 Otherwise, check each of these. Anything you cannot explain counts as a break-in: save a copy
 in the `incident` folder, then reinstall.
 
-**Ways to sign in.** Every key should be one you know, and the deploy user's line must still
-start with `restrict,command=`. The second command prints the SSH server's settings: look for
-an `AuthorizedKeysFile`, `AuthorizedKeysCommand`, `TrustedUserCAKeys` or `Match` line you did
-not write, because each can let in a key the first command does not show:
+**Ways to sign in.** Every key should be one you know, including any old key of your own that
+you still have to delete in step 5, and the deploy user's line must still start with
+`restrict,command=`. The second command prints the SSH server's settings: look for an
+`AuthorizedKeysFile`, `AuthorizedKeysCommand`, `TrustedUserCAKeys` or `Match` line you did not
+write, because each can let in a key the first command does not show:
 
 ```sh
 sudo find / \( -path /proc -o -path /sys \) -prune -o -name 'authorized_keys*' -exec ls -l {} + -exec cat {} +
@@ -222,8 +265,8 @@ sudo sh -c 'find /etc/systemd /root/.config/systemd /home/*/.config/systemd -new
 sudo ls /var/lib/systemd/linger
 ```
 
-**Docker.** This app has the containers `db`, `backup`, `scheduler`, `web` and a stopped
-`migrate`; the networks `data`, `egress` and `dashboard`; and the volumes `pgdata` and
+**Docker.** This app has the containers `db`, `backup`, `scheduler`, `web` and sometimes a
+stopped `migrate`; the networks `data`, `egress` and `dashboard`; and the volumes `pgdata` and
 `scheduler-state`. Compare image digests with `compose.yaml` and `Dockerfile` on GitHub:
 
 ```sh
@@ -249,23 +292,32 @@ and in each provider account you changed in step 3.
 
 ## 5. Bring it back
 
-1. Reconnect the network and install operating system updates.
+1. Reconnect the network, with the keyboard and screen still connected. If your old SSH keys are
+   still in `authorized_keys`, [test the new key and delete them](#changing-your-own-ssh-key) now,
+   before anything else. Then install operating system updates.
 2. Rejoin Tailscale with `sudo tailscale up`. Sign in with your own account, not with a saved
-   key.
+   key. Check that your new SSH key signs in from another computer. Only then take the keyboard
+   and screen away.
 3. Put the replacements from step 3 in `.env`, and
    [change the database passwords](#changing-the-database-passwords) to match. A database made
    by a reinstall already has the new ones.
 4. Run `tailscale ip -4`. The server is a new device, so its address may have changed. If so,
    update `DASHBOARD_BIND` and `DASHBOARD_HOSTNAMES` in `.env`, and `DEPLOY_HOST` and
    `DEPLOY_KNOWN_HOSTS` in Sekreton.
-5. Check that the release you are about to run is one you trust, then rebuild and recreate
-   everything. Leave out `web` if you do not use the dashboard:
+5. Check that the release you are about to run is one you trust, then rebuild it and check the
+   database. Leave out `web` if you do not use the dashboard:
 
    ```sh
    cd ~/portfolio-digest
    docker compose build --pull --no-cache migrate scheduler web
    docker compose up -d --no-deps --force-recreate --wait db
    docker compose run --rm migrate health
+   ```
+
+   Only if the last line starts with `OK`, recreate everything else, again without `web` if you
+   do not use it:
+
+   ```sh
    docker compose up -d --no-deps --force-recreate backup scheduler web
    scripts/check-compose-networks.sh
    ```

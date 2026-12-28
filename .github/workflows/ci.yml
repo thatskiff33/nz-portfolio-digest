@@ -95,8 +95,19 @@ jobs:
       - run: docker run --rm portfolio-digest:ci --version
       - name: Compose file is valid
         run: POSTGRES_ADMIN_PASSWORD=x APP_DB_PASSWORD=x docker compose config --quiet
+      - name: Dashboard port is published, and only the right containers reach the internet
+        run: |
+          POSTGRES_ADMIN_PASSWORD=$(openssl rand -hex 16)
+          APP_DB_PASSWORD=$(openssl rand -hex 16)
+          DASHBOARD_PASSWORD=$(openssl rand -hex 16)
+          export POSTGRES_ADMIN_PASSWORD APP_DB_PASSWORD DASHBOARD_PASSWORD
+          trap 'docker compose logs --tail 50; docker compose down -v' EXIT
+          docker compose up -d --build db web
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors -o /dev/null \
+            http://127.0.0.1:8000/login
+          scripts/check-compose-networks.sh
       - name: Shell scripts are valid
-        run: shellcheck scripts/backup.sh scripts/db-init/*.sh
+        run: shellcheck scripts/*.sh scripts/db-init/*.sh
 
   windows:
     runs-on: windows-latest

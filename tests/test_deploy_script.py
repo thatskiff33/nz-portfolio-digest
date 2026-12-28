@@ -1,4 +1,4 @@
-"""Exercise the remote deployment body with stand-in Git and Compose commands."""
+"""Exercise both halves of a deployment with stand-in SSH, Git and Compose commands."""
 
 import os
 import shutil
@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts/deploy.sh"
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 SH = shutil.which("sh")
 pytestmark = [
     pytest.mark.posix,
@@ -17,6 +17,8 @@ pytestmark = [
 
 @pytest.fixture
 def deployment(tmp_path):
+    if shutil.which("flock") is None:
+        pytest.skip("the server script needs flock")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     for name, body in {
@@ -56,14 +58,19 @@ def deploy(deployment, password=None, container="", fail=""):
     root, bin_dir = deployment
     if password is not None:
         (root / ".env").write_text(password)
-    # Run the actual heredoc body, bypassing only the SSH transport.
-    body = SCRIPT.read_text().split("<<'REMOTE'\n", 1)[1].rsplit("\nREMOTE", 1)[0]
+    script = root / "scripts/server-update.sh"
+    script.parent.mkdir()
+    shutil.copy(SCRIPTS / "server-update.sh", script)
+    # As sshd's forced command would: by absolute path, from somewhere else.
+    elsewhere = root / "home"
+    elsewhere.mkdir()
     result = subprocess.run(  # noqa: S603
-        [SH, "-s", "--", str(root)],
-        input="umask 077\n" + body,
+        [str(script)],
+        stdin=subprocess.DEVNULL,
         text=True,
         capture_output=True,
-        cwd=root,
+        cwd=elsewhere,
+        umask=0o077,
         timeout=20,
         env={
             **os.environ,
@@ -72,13 +79,16 @@ def deploy(deployment, password=None, container="", fail=""):
             "METADATA": str(root / "metadata"),
             "WEB_CONTAINER": container,
             "FAIL": fail,
+            "SSH_ORIGINAL_COMMAND": "touch executed",
         },
     )
+    assert not list(root.rglob("executed"))
     assert "invented-secret" not in result.stdout + result.stderr
     assert (root / "schedules.toml").read_text() == "private schedule"
     if os.name != "nt":
         assert (root / "schedules.toml").stat().st_mode & 0o777 == 0o644
-    return result, (root / "log").read_text().splitlines()
+    log = root / "log"
+    return result, log.read_text().splitlines() if log.exists() else []
 
 
 @pytest.mark.parametrize("container", ["running-web", "stopped-web"])
@@ -90,6 +100,8 @@ def test_existing_dashboard_is_rebuilt_and_restarted(deployment, container):
         "git pull --ff-only origin main",
         "compose build migrate scheduler web",
         "compose stop scheduler web",
+        # A change to the database's networks must land before `migrate` tries to reach it.
+        "compose up -d --no-deps --wait db",
         "compose run --rm migrate",
         "compose run --rm migrate health",
         "compose up -d --no-deps db backup scheduler web",
@@ -123,7 +135,6 @@ def test_password_detection_is_private_and_does_not_execute_env(deployment, pass
     suffix = " web" if enabled else ""
     assert f"compose build migrate scheduler{suffix}" in log
     assert f"compose up -d --no-deps db backup scheduler{suffix}" in log
-    assert not (deployment[0] / "executed").exists()
 
 
 @pytest.mark.parametrize(
@@ -132,6 +143,7 @@ def test_password_detection_is_private_and_does_not_execute_env(deployment, pass
         "git-pull",
         "backup --once",
         "compose build",
+        "compose up -d --no-deps --wait db",
         "compose run --rm migrate",
         "compose run --rm migrate health",
     ],
@@ -139,21 +151,96 @@ def test_password_detection_is_private_and_does_not_execute_env(deployment, pass
 def test_failed_deploy_never_restarts_services(deployment, failure):
     result, log = deploy(deployment, container="stopped-web", fail=failure)
     assert result.returncode != 0
-    assert not any(command.startswith("compose up") for command in log)
+    started = {
+        service
+        for command in log
+        if command.startswith("compose up")
+        for service in ("scheduler", "web", "backup")
+        if service in command.split()
+    }
+    assert started == set()
+    if failure.startswith("compose up"):
+        assert "compose run --rm migrate" not in log
     if failure in {"compose run --rm migrate", "compose run --rm migrate health"}:
         assert "compose stop scheduler web" in log
+
+
+def test_second_update_does_nothing_while_one_is_running(deployment):
+    import fcntl
+
+    checkout = os.open(deployment[0], os.O_RDONLY)
+    try:
+        fcntl.flock(checkout, fcntl.LOCK_EX)
+        result, log = deploy(deployment)
+    finally:
+        os.close(checkout)
+    assert result.returncode != 0
+    assert "already running" in result.stderr
+    assert log == []
+
+
+def run_deploy_script(tmp_path, **overrides):
+    """Run deploy.sh with a stand-in ssh. Returns its result and ssh's arguments and input."""
+    ssh = tmp_path / "ssh"
+    ssh.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$LOG"\ncat > "$LOG.stdin"\n')
+    ssh.chmod(0o755)
+    log = tmp_path / "log"
+    result = subprocess.run(  # noqa: S603
+        [str(SCRIPTS / "deploy.sh")],
+        input="not for the server",
+        text=True,
+        capture_output=True,
+        timeout=20,
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "LOG": str(log),
+            "DEPLOY_HOST": "server.example.invalid",
+            "DEPLOY_USER": "deployer",
+            "DEPLOY_SSH_KEY": "invented-secret",
+            "DEPLOY_KNOWN_HOSTS": "invented-host-key",
+            **overrides,
+        },
+    )
+    if not log.exists():
+        return result, None, None
+    return result, log.read_text().splitlines(), (tmp_path / "log.stdin").read_text()
+
+
+def test_deploy_asks_for_the_update_and_sends_nothing_else(tmp_path):
+    result, arguments, stdin = run_deploy_script(tmp_path)
+    assert result.returncode == 0, result.stderr
+    # A script sent as an argument or on stdin would need a key that can open a shell.
+    assert arguments[-2:] == ["deployer@server.example.invalid", "portfolio-digest-update"]
+    assert stdin == ""
+    assert "StrictHostKeyChecking=yes" in arguments
+    assert "invented-secret" not in "\n".join(arguments) + result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"DEPLOY_HOST": "server.example.invalid; reboot"},
+        {"DEPLOY_HOST": "server example"},
+        {"DEPLOY_USER": "-oProxyCommand"},
+        {"DEPLOY_USER": "deployer@elsewhere"},
+    ],
+)
+def test_deploy_refuses_an_ambiguous_host_or_user(tmp_path, overrides):
+    result, arguments, _ = run_deploy_script(tmp_path, **overrides)
+    assert result.returncode == 2
+    assert arguments is None
 
 
 def test_deploy_shellcheck():
     shellcheck = shutil.which("shellcheck")
     if shellcheck is None:
         pytest.skip("shellcheck is installed by the verification environment")
-    remote = SCRIPT.read_text().split("<<'REMOTE'\n", 1)[1].rsplit("\nREMOTE", 1)[0]
-    for command, body in [
-        ([shellcheck, str(SCRIPT)], None),
-        ([shellcheck, "--shell=sh", "-"], remote),
-    ]:
-        result = subprocess.run(  # noqa: S603
-            command, input=body, text=True, capture_output=True, timeout=20
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
+    scripts = ["deploy.sh", "server-update.sh", "check-compose-networks.sh"]
+    result = subprocess.run(  # noqa: S603
+        [shellcheck, *(str(SCRIPTS / name) for name in scripts)],
+        text=True,
+        capture_output=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

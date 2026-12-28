@@ -414,20 +414,49 @@ def test_rollback_changes_nothing_when_the_checkout_is_refused(failed_update):
     assert "old release ready" in guide_steps(ROLLBACK)[checkout]
 
 
-def test_rollback_keeps_the_current_schedule_when_the_saved_copy_is_out_of_date(failed_update):
+def kept_copies(root):
+    """The dated copies of the schedule that the rollback keeps, oldest first."""
+    return sorted((root / "home").glob("schedules.toml.before-rollback-*"))
+
+
+@pytest.mark.parametrize("saved", ["an older copy", ""], ids=["out of date", "failed copy"])
+def test_rollback_keeps_the_current_schedule_whatever_the_saved_copy_holds(failed_update, saved):
     deployment, _, _ = failed_update
     root = deployment[0]
     checkout = step_with("git checkout", ROLLBACK)
     steps = [filled_in(step) for step in guide_steps(ROLLBACK)[: checkout + 1]]
     follow(deployment, [])
-    (root / "home/schedules.toml.private").write_text("an older copy")
+    (root / "home/schedules.toml.private").write_text(saved)
+    # Left by an earlier rollback: it must not stop this one from keeping its own copy.
+    earlier = root / "home/schedules.toml.before-rollback-20260101T000000Z"
+    earlier.write_text("an earlier rollback")
     # The second time is after a lost terminal, when the checkout no longer holds the good one.
     for _ in range(2):
         result, _ = follow(deployment, steps)
         assert "old release ready" in result.stdout
-        kept = root / "home/schedules.toml.before-rollback"
-        assert kept.read_text() == "private schedule"
-        assert kept.stat().st_mode & 0o777 == 0o600
+        assert (root / "schedules.toml").read_text() == (saved or "private schedule")
+        kept = kept_copies(root)
+        assert kept[0].read_text() == "an earlier rollback"
+        assert kept[1].read_text() == "private schedule"
+        assert kept[1].stat().st_mode & 0o777 == 0o600
+        git(root, "restore", "schedules.toml")
+    follow(deployment, guide_steps(ROLLBACK)[-1:])
+    assert not kept_copies(root), "step 15 removes the copies by the name step 7 gives them"
+
+
+@pytest.mark.parametrize("heading", [FIRST_UPDATE, ROLLBACK, UPDATE_AGAIN, "Test a restore"])
+def test_no_block_discards_a_schedule_that_has_no_saved_copy(failed_update, heading):
+    deployment, old, new = failed_update
+    root = deployment[0]
+    follow(deployment, [])
+    blocks = re.findall(r"^ *```sh\n.*?^ *```$", guide_section(heading), re.M | re.S)
+    (block,) = (commands_in(text) for text in blocks if "git restore schedules.toml" in text)
+    # A stand-in for a full disk or a home folder that cannot be written to.
+    no_copies = "umask() { exit 1; }"
+    result, _ = follow(deployment, [no_copies, "original=main", f"previous_release={old}", block])
+    assert git(root, "rev-parse", "HEAD") == new
+    assert_schedule_kept(root)
+    assert not re.search("back where it was|old release ready|back on main", result.stdout)
 
 
 def test_the_whole_backup_is_read_before_the_database_is_emptied():
@@ -444,7 +473,7 @@ def test_testing_a_restore_returns_the_server_to_where_it_was(failed_update):
     root = deployment[0]
     text = guide_section("Test a restore")
     assert "steps 6 and 7 of the [rollback]" in text
-    assert "do steps 5, 8, 9 and 13 to 15 of the rollback" in text
+    assert re.search(r"do\s+steps\s+5,\s+8,\s+9\s+and\s+13\s+to\s+15\s+of\s+the\s+rollback", text)
     rollback = [filled_in(step) for step in guide_steps(ROLLBACK)]
     blocks = re.findall(r"^```sh\n.*?^```$", text, re.M | re.S)
     note, test, back = (
@@ -456,8 +485,11 @@ def test_testing_a_restore_returns_the_server_to_where_it_was(failed_update):
     assert result.stdout.splitlines()[-1] == old
     assert "built the old release" in log and "built the new release" not in log
     resume = [rollback[n - 1] for n in (5, 8, 9, 13, 14, 15)]
-    result, log = follow(deployment, ["original=main", back, *resume], container="stopped-web")
-    assert "back where it was" in result.stdout
+    # The way back may be pasted twice, before step 15 and again after it.
+    steps = ["original=main", back, back, *resume, "echo STEP 15 DONE", back]
+    result, log = follow(deployment, steps, container="stopped-web")
+    before, after = result.stdout.split("STEP 15 DONE\n")
+    assert before.count("back where it was") == 2 and after == ""
     assert git(root, "branch", "--show-current") == "main"
     assert git(root, "rev-parse", "HEAD") == new
     assert "built the new release" in log

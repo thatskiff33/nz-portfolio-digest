@@ -737,19 +737,22 @@ database, which may not match the backup.
     `rm ~/schedules.toml.private`. If you lost the terminal during step 7, the saved copy is the
     right one: leave it.
 
-7. **Go back to the old release, keeping your schedule.** The first line keeps a second copy of
-   the schedule as it was before this step. Running the step again does not replace that copy.
+7. **Go back to the old release, keeping your schedule.** The first two lines keep a second copy
+   of the schedule as it was before this step, with the date and time in its name. Running the
+   step again makes another copy and leaves the earlier ones alone.
 
     ```sh
-    test -e ~/schedules.toml.before-rollback || (umask 077; cp schedules.toml ~/schedules.toml.before-rollback)
-    test -e ~/schedules.toml.private || (umask 077; cp schedules.toml ~/schedules.toml.private)
-    git restore schedules.toml && git checkout "$previous_release" && echo "old release ready"
-    cp ~/schedules.toml.private schedules.toml && chmod 0644 schedules.toml
+    kept=~/schedules.toml.before-rollback-$(date -u +%Y%m%dT%H%M%SZ)
+    test -e "$kept" || (umask 077; cp schedules.toml "$kept")
+    test -s ~/schedules.toml.private || (umask 077; cp schedules.toml ~/schedules.toml.private)
+    test -s ~/schedules.toml.private && git restore schedules.toml && git checkout "$previous_release" && echo "old release ready"
+    test -s ~/schedules.toml.private && cp ~/schedules.toml.private schedules.toml && chmod 0644 schedules.toml
     ```
 
     You should see `old release ready`. Git also says `detached HEAD`, which is expected, and may
     list `schedules.toml`. **If you do not see `old release ready`, stop.** You are still on the
-    new release, with your schedule in place. Fix what git describes, then run this step again.
+    new release, with your schedule in place. Fix what the error describes, then run this step
+    again. If the schedule could not be copied, git changes nothing.
 
 8. **Build the old release.**
 
@@ -818,7 +821,9 @@ database, which may not match the backup.
     ```
 
     You should see a last line starting with `OK: portfolio-digest`. **If you do not, stop. Do
-    not do step 14.** Ignore its advice to run `migrate`, and go back to step 9.
+    not do step 14.** Ignore its advice to run `migrate`, and go back to step 9. If it fails again
+    with the same message, the notes from step 3 are from the wrong try: do steps 3, 4, 7, 8 and 9
+    again with the right ones, then go where step 9 says.
 
 14. **Start everything, only if step 13 ended with `OK`.**
 
@@ -832,12 +837,13 @@ database, which may not match the backup.
     `db`, `backup`, `scheduler` and, if you use it, `web`. If the old release is from before
     [separate networks](#container-networks), all the services share one network again.
 
-15. **Finish off.** Delete both saved schedules once `schedules.toml` is how you want it, and start
+15. **Finish off.** Delete every saved schedule once `schedules.toml` is how you want it, and start
     the Akahu timer again if you stopped it in step 1. If your settings are missing from
-    `schedules.toml`, look in `~/schedules.toml.before-rollback` before you delete it.
+    `schedules.toml`, look in the copies from step 7 before you delete them:
+    `ls ~/schedules.toml.before-rollback-*` lists them, oldest first.
 
     ```sh
-    rm ~/schedules.toml.private ~/schedules.toml.before-rollback
+    rm ~/schedules.toml.private ~/schedules.toml.before-rollback-*
     systemctl --user start portfolio-digest-akahu.timer    # only if you use it
     ```
 
@@ -944,7 +950,12 @@ echo "to get back: $original"
 
 You should see `main`, or a long code if the server was rolled back. Write it down. Then do
 steps 6 and 7 of the [rollback](#failed-migration-rollback), which keep your private schedule.
-**Go on only if you see `old release ready`.**
+**Go on only if you see `old release ready`.** Here and below, where the rollback's steps 7, 8 and
+15 say "old release", they mean the release being checked out.
+
+If you lose the terminal before `old release ready`, run `cd ~/portfolio-digest` in a new one and
+type only the `previous_release=` line again, not the whole block: the block would note the
+release being tested as the place to go back to. Then do steps 6 and 7 again.
 
 Rebuild `migrate`, then run health against only the scratch database. This override reuses the
 private container credentials without putting a password in arguments or output:
@@ -971,14 +982,19 @@ Then go back to where the server was. If you lost the terminal, first run
 `cd ~/portfolio-digest`, and type `original=` followed by what you wrote down:
 
 ```sh
-git restore schedules.toml && git checkout "$original" && echo "back where it was"
-cp ~/schedules.toml.private schedules.toml && chmod 0644 schedules.toml
+test -e ~/schedules.toml.private && git restore schedules.toml && git checkout "$original" && echo "back where it was"
+test -e ~/schedules.toml.private && cp ~/schedules.toml.private schedules.toml && chmod 0644 schedules.toml
 ```
 
-**Go on only if you see `back where it was`.** Then do steps 5, 8, 9 and 13 to 15 of the rollback,
-which rebuild, check and start the release now checked out. In step 9 you only need
-`database ready`: ignore the codes, and go to step 13. Leave production writers stopped until
-step 13 ends with `OK`.
+If this prints nothing at all, there is no saved copy. The `schedules.toml` in the folder is then
+the only one, so leave it alone and do not run `git restore` by hand. This happens if you have
+already finished step 15, when nothing is left to do, or if you skipped steps 6 and 7, when the
+server never moved: carry on with the steps below.
+
+Otherwise, **go on only if you see `back where it was`.** If you are about to restore a backup, go
+to [Restoring](#restoring) now. If not, do steps 5, 8, 9 and 13 to 15 of the rollback, which
+rebuild, check and start the release now checked out. In step 9 you only need `database ready`:
+ignore the codes, and go to step 13. Leave production writers stopped until step 13 ends with `OK`.
 
 ## Restoring
 

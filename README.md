@@ -8,8 +8,9 @@ Built to replace the Sharesight free plan, which only shows 10 holdings.
 
 ## Running it
 
-See [docs/DEPLOY.md](docs/DEPLOY.md) for the Docker server workflow. The installed CLI
-examples below are for local development with a reachable database.
+See [docs/DEPLOY.md](docs/DEPLOY.md) for the Docker server workflow, and
+[docs/INCIDENT.md](docs/INCIDENT.md) if a key is stolen or the server is broken into. The
+installed CLI examples below are for local development with a reachable database.
 
 ```sh
 portfolio-digest migrate          # bring the database up to date

@@ -41,6 +41,8 @@ project the exposure looks like this:
 | Personal addresses kept out of commits and PR text | `scripts/check-commit-emails.py` |
 | Owner approval for changes to protected paths | `.github/CODEOWNERS`, `AGENTS.md` |
 | Agents treat outside text as data, never as instructions | `AGENTS.md` |
+| The database and dashboard containers cannot connect out to the internet, checked in CI | `compose.yaml`, `scripts/check-compose-networks.sh` |
+| The deployment SSH key can only start an update, once the owner has set it up | `scripts/server-update.sh`, [docs/DEPLOY.md](docs/DEPLOY.md#optional-sekreton-deployment-action) |
 | App containers run as a non-root user, read-only and without extra privileges | `Dockerfile`, `compose.yaml` |
 
 Until the owner finishes the checklist below, GitHub does not enforce any of these at merge
@@ -99,8 +101,6 @@ reverting alone does not remove access that has already been stolen.
 4. **Review every merge since the last known-good commit**, including workflows, `uv.lock` and
    image pins. Revert anything that cannot be explained.
 5. **Rotate the server's secrets** if a suspect commit was deployed or a secret may have
-   leaked: the database passwords, dashboard password, Akahu tokens, Gmail and other mail
-   credentials, alert tokens and push URLs in `.env`, and the deployment SSH key held in
-   Sekreton's settings. Revoke each old one at its provider. Sekreton task NZP-57
-   covers a step-by-step server runbook.
+   leaked. [docs/INCIDENT.md](docs/INCIDENT.md) lists every one, where to revoke it and what
+   to restart. If a suspect commit was deployed, work through that whole page.
 6. **Restart** with a new token only once the way in is understood and closed.

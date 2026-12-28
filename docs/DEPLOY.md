@@ -3,7 +3,10 @@
 The app runs as its own Docker Compose project, `portfolio-digest`, with its own Postgres
 container. It is fully separate from anything else on the server, including any existing
 Postgres 18. The dashboard publishes only a loopback or Tailscale host port; the database
-is not published.
+is not published. It needs Docker Engine 25.0.5 or later: see
+[Container networks](#container-networks).
+
+If a key may have been stolen or the server broken into, go to [INCIDENT.md](INCIDENT.md).
 
 ## First install
 
@@ -365,7 +368,8 @@ docker compose run --rm backup --once            # stop unless it prints "backup
 
 Detect dashboard use before stopping anything. An existing container, even when stopped,
 or a non-empty password in the server's `.env` enables it. Read the file as data, never
-source it or print its contents. This is the same detection used by `scripts/deploy.sh`:
+source it or print its contents. This is the same detection used by
+`scripts/server-update.sh`:
 
 ```sh
 web_enabled=false
@@ -394,7 +398,7 @@ elif [ -f .env ] && awk '
 fi
 ```
 
-Preserve the private `schedules.toml` before a fast-forward update, as the deploy script
+Preserve the private `schedules.toml` before a fast-forward update, as the update script
 does. Restore the private copy afterwards and add any newly documented schedule entries.
 Keep this copy outside git with owner-only access.
 
@@ -409,6 +413,8 @@ set -- migrate scheduler
 if [ "$web_enabled" = true ]; then set -- "$@" web; fi
 docker compose build "$@"
 docker compose stop scheduler web
+# Before migrate, which cannot reach a database still on an older release's network.
+docker compose up -d --no-deps --wait db
 docker compose run --rm migrate
 docker compose run --rm migrate health
 # Only after both commands succeeded:
@@ -430,8 +436,8 @@ match the saved schema. Preserve the private schedule around each checkout and r
 its mode to `0644` so the scheduler can read it.
 
 If `migrate` itself failed, its database transaction rolled back: check out and rebuild
-the previous release, skip the schema reset and dump restore below, then run health
-before restarting services. A restore is needed when migration committed successfully
+the previous release and start its `db`, skip the schema reset and dump restore below, then
+run health before restarting services. A restore is needed when migration committed successfully
 but health or a later check failed and you must return to the pre-update schema.
 
 For a restore, reset `public` first. Newer migrations can add foreign keys from tables
@@ -445,6 +451,7 @@ git checkout "$previous_release"
 set -- migrate scheduler
 if [ "$web_enabled" = true ]; then set -- "$@" web; fi
 docker compose build "$@"
+docker compose up -d --no-deps --wait db         # back on that release's network
 docker compose exec -T db psql -U portfolio -d portfolio -v ON_ERROR_STOP=1 --single-transaction <<'SQL'
 DROP SCHEMA public CASCADE;
 CREATE SCHEMA public AUTHORIZATION portfolio;
@@ -531,6 +538,7 @@ container credentials without putting a password in arguments or output:
 ```sh
 git checkout <matching-release-commit>
 docker compose build migrate
+docker compose up -d --no-deps --wait db         # on that release's network
 docker compose run --rm --entrypoint python migrate -c '
 import os
 from sqlalchemy.engine import make_url
@@ -544,9 +552,9 @@ docker compose exec -T db psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
 ```
 
 Do not migrate the scratch database before health: that would conceal a release mismatch.
-Return to the original release and rebuild its images before resuming services. If any
-step fails, inspect it and remove the scratch database once finished. Leave production
-writers stopped until their own release and health are verified.
+Return to the original release, rebuild its images and run the same `up` command for `db`
+before resuming services. If any step fails, inspect it and remove the scratch database once
+finished. Leave production writers stopped until their own release and health are verified.
 
 ## Restoring
 
@@ -601,6 +609,53 @@ passes. Leave services stopped on restore or health failure.
 - The app and the backups log in as the `portfolio` role, which owns its own database but
   is not a superuser and cannot connect to any other database. The `postgres` superuser
   password is only given to the database container.
+
+## Container networks
+
+Each service joins only the networks it needs, so a break-in to one container reaches less:
+
+| Service | Database | Internet | Published port |
+| --- | --- | --- | --- |
+| `db` | itself | no | none |
+| `web` | yes | no working connection | the dashboard |
+| `migrate`, `scheduler` | yes | yes: prices, Akahu, Gmail, mail, monitoring pings | none |
+| `backup` | yes | yes: its optional monitoring ping | none |
+
+`db` is on an internal Docker network, which has no route out. An internal network cannot
+publish a port, so `web` also joins the `dashboard` network, where Docker's outbound address
+translation is off. Replies from the internet cannot find their way back to `web`, so it
+cannot hold a connection open.
+
+What this does not do:
+
+- **It is not a firewall for `web`.** Packets can still leave the server unanswered, and
+  Docker still forwards its DNS lookups, so a determined attacker could leak small amounts of
+  data. A proxy container in front of `web` would be the way to block it completely.
+- **It does not protect the server from its own containers.** A container can still connect
+  to services listening on all of the server's addresses, such as SSH.
+
+Docker Engine 25.0.5 or later is needed because older versions forward DNS lookups even from
+an internal network. Check with `docker version`.
+
+After any change here, or to Docker itself, check the running server:
+
+```sh
+scripts/check-compose-networks.sh                # every line should start with "ok"
+```
+
+### First update to separate networks
+
+If `docker network ls` shows `portfolio-digest_default`, the server was set up when every
+container shared one network. Do the next update by hand with the steps in
+[Updating](#updating). `db` restarts once as it moves. Then run the check above, open the
+dashboard, and remove the old network:
+
+```sh
+docker network rm portfolio-digest_default
+```
+
+If Docker says the network is still in use, `docker network inspect portfolio-digest_default`
+names the container that has not been recreated yet.
 
 ## Dashboard upgrade note
 
@@ -688,20 +743,121 @@ Values exclude cash; changes in value include trades and are not investment retu
 ## Optional Sekreton deployment action
 
 After first install, the manual `server` action in `.sekreton/config.toml` runs
-`scripts/deploy.sh` over SSH. The server must already have Docker Compose, a `main`
-checkout, its private `.env`, and a working backup directory. Disable the old systemd
-price timer as described above before the first action. Under Settings → Deploy & Publish,
-set `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_CHECKOUT` (absolute path without spaces),
-`DEPLOY_SSH_KEY` and `DEPLOY_KNOWN_HOSTS` (a host key verified independently).
-The deployment identity needs access to that checkout and Docker. Mail and database
-credentials stay in the server's `.env`; the action does not receive them.
+`scripts/deploy.sh`, which signs in to the server over SSH and asks for an update. It never
+runs by itself on merge. The update is `scripts/server-update.sh`, which is already on the
+server. The deploy key is tied to that one script, so a stolen key cannot open a shell, copy
+files or read `.env`.
 
-The script preserves the server's schedule configuration, fast-forwards `main`, takes a
-backup and records recovery metadata before updating code. It builds the app and optional
-web, stops scheduler and web before migrating, checks database health, then starts the
-services including web when enabled. Migration or health failure leaves scheduler and web
-stopped for investigation.
-Deployment does not run automatically on merge.
+The script takes a backup and records recovery metadata, preserves the server's schedule
+configuration, then fast-forwards `main`. It builds the app and optional web, stops scheduler
+and web before migrating, checks database health, then starts the services including web when
+enabled. Migration or health failure leaves scheduler and web stopped for investigation. A
+second update cannot start while one is running. Mail and database credentials stay in the
+server's `.env`; the action does not receive them.
+
+The setup below is done once, by hand, on the server. Bring the server up to date with
+[Updating](#updating) first, so that `scripts/server-update.sh` is there. Disable the old
+systemd price timer as described above.
+
+### 1. Create the deploy user
+
+Use an account that does nothing else. It has no password and no sudo. **It does have Docker
+access, and that is as powerful as root**, which is why its key must be limited in steps 2
+and 3. It has to own the checkout, `.env`, the backup folder and the Akahu timer.
+
+```sh
+# As your own user. Replace <deploy-user> with the name you choose.
+sudo adduser --disabled-password --gecos "" <deploy-user>
+sudo usermod -aG docker <deploy-user>
+sudo loginctl enable-linger <deploy-user>        # keeps its Akahu timer running
+
+# Stop everything using the old location, then move it.
+systemctl --user disable --now portfolio-digest-akahu.timer    # only if installed
+cd ~/portfolio-digest
+docker compose stop
+cd ~
+sudo mv ~/portfolio-digest /home/<deploy-user>/portfolio-digest
+sudo chown -R <deploy-user>: /home/<deploy-user>/portfolio-digest
+```
+
+If `BACKUP_DIR` is outside the checkout, change its owner in the same way. Then start the
+services again as the new user:
+
+```sh
+sudo -iu <deploy-user>
+cd ~/portfolio-digest
+git remote get-url origin                        # must be the https:// address
+nano .env                                        # BACKUP_UID and BACKUP_GID: see below
+docker compose up -d db backup scheduler         # add web if you use the dashboard
+```
+
+Set `BACKUP_UID` and `BACKUP_GID` to what `id -u` and `id -g` print for the new user. If you
+use the Akahu timer, run `export XDG_RUNTIME_DIR=/run/user/$(id -u)` and then install it again
+from [Akahu setup](AKAHU.md#nightly-run-and-monitoring). From now on, run the commands in this
+guide as this user, starting with `sudo -iu <deploy-user>` from your own account.
+
+### 2. Limit the key
+
+On your own computer, make a key used for nothing else:
+
+```sh
+ssh-keygen -t ed25519 -N "" -C portfolio-digest-deploy -f portfolio-digest-deploy
+```
+
+On the server, as the deploy user, add its public half to `~/.ssh/authorized_keys` as one
+line. The folder needs mode `700` and the file `600`:
+
+```text
+restrict,command="/home/<deploy-user>/portfolio-digest/scripts/server-update.sh" ssh-ed25519 <public key>
+```
+
+`command=` runs the update whatever the caller asks for. `restrict` turns off terminals and
+every kind of forwarding.
+
+### 3. Limit the user
+
+This repeats the limits in the SSH server's own settings, so that a key added to
+`authorized_keys` later is held to them too. As your own user, create
+`/etc/ssh/sshd_config.d/portfolio-digest-deploy.conf`:
+
+```text
+Match User <deploy-user>
+    ForceCommand /home/<deploy-user>/portfolio-digest/scripts/server-update.sh
+    AuthenticationMethods publickey
+    PasswordAuthentication no
+    PermitTTY no
+    AllowTcpForwarding no
+    DisableForwarding yes
+```
+
+Keep your current session open while you check and load it:
+
+```sh
+sudo sshd -t && sudo systemctl reload ssh
+# Must print the forced command. If it prints "none", sshd is not reading that folder.
+sudo sshd -T -C user=<deploy-user>,host=any,addr=127.0.0.1 | grep forcecommand
+```
+
+If you use Tailscale SSH (`tailscale up --ssh`), it answers SSH over Tailscale itself and
+ignores both of these files. Turn it off, or make sure your tailnet policy lets nobody sign in
+as the deploy user.
+
+### 4. Give Sekreton the key
+
+Under Settings → Deploy & Publish, set these four secrets, then delete the private key file
+from your computer:
+
+- `DEPLOY_HOST`: the server's address. Sekreton must be able to reach it.
+- `DEPLOY_USER`: the deploy user's name.
+- `DEPLOY_SSH_KEY`: the whole private key file.
+- `DEPLOY_KNOWN_HOSTS`: the address, a space, then the contents of
+  `/etc/ssh/ssh_host_ed25519_key.pub` read on the server itself.
+
+Run the `server` action once. If it fails with `portfolio-digest-update: command not found`,
+the key is not limited: go back to step 2.
+
+Whoever steals this key can still start updates, each with a backup and a short restart.
+Deleting its line from `authorized_keys` stops that. See [INCIDENT.md](INCIDENT.md).
 
 ### Price and movement alerts
 

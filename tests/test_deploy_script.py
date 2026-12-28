@@ -1,4 +1,4 @@
-"""Exercise both halves of a deployment, and the first update by hand, with stand-in commands."""
+"""Exercise both halves of a deployment, and the guide's steps by hand, with stand-in commands."""
 
 import os
 import re
@@ -38,9 +38,11 @@ esac
 printf '%s\n' "$*" >> "$LOG"
 case "$*" in
   'compose up '*) cat >> "$LOG.answers" ;;
+  'compose build '*) if [ -f release ]; then cat release >> "$LOG"; fi ;;
   'compose ps --all --quiet web') printf '%s' "$WEB_CONTAINER" ;;
-  'compose exec -T db psql '*) echo invented-revision ;;
-  'compose run --rm --entrypoint sh backup -c '*) cat > "$METADATA" ;;
+  'compose exec -T db psql '*' -Atc '*) echo invented-revision ;;
+  'compose exec -T db p'*) cat >> "$LOG.database" ;;
+  'compose run --rm '*'--entrypoint sh backup -c '*) cat > "$METADATA" ;;
 esac
 if [ -n "$FAIL" ]; then
   case "$*" in *"$FAIL"*) exit 1 ;; esac
@@ -186,20 +188,34 @@ def test_second_update_does_nothing_while_one_is_running(deployment):
     assert log == []
 
 
-def first_update_steps():
-    """The commands of each numbered step of "First update" in docs/DEPLOY.md."""
+FIRST_UPDATE = "First update to separate networks"
+ROLLBACK = "Failed-migration rollback"
+UPDATE_AGAIN = "Updating again after a rollback"
+
+
+def guide_section(heading):
     guide = (ROOT / "docs/DEPLOY.md").read_text()
-    section = guide.split("### First update to separate networks\n")[1].split("\n### ")[0]
-    steps = re.split(r"^(\d+)\. ", section, flags=re.MULTILINE)[1:]
+    return re.split(r"\n##+ ", guide.split(f"# {heading}\n")[1])[0]
+
+
+def commands_in(text):
+    blocks = re.findall(r"^ *```sh\n(.*?)^ *```$", text, re.M | re.S)
+    return "".join(map(textwrap.dedent, blocks))
+
+
+def guide_steps(heading):
+    """The commands of each numbered step in one section of docs/DEPLOY.md."""
+    steps = re.split(r"^(\d+)\. ", guide_section(heading), flags=re.MULTILINE)[1:]
     assert steps[::2] == [str(n) for n in range(1, len(steps) // 2 + 1)]
-    return [
-        "".join(map(textwrap.dedent, re.findall(r"^ +```sh\n(.*?)^ +```$", step, re.M | re.S)))
-        for step in steps[1::2]
-    ]
+    return [commands_in(step) for step in steps[1::2]]
 
 
-def step_with(command):
-    (number,) = (n for n, step in enumerate(first_update_steps()) if command in step)
+def first_update_steps():
+    return guide_steps(FIRST_UPDATE)
+
+
+def step_with(command, heading=FIRST_UPDATE):
+    (number,) = (n for n, step in enumerate(guide_steps(heading)) if command in step)
     return number
 
 
@@ -289,6 +305,156 @@ def test_first_update_step_that_migrates_cannot_start_services(deployment, failu
     assert result.returncode != 0
     assert log[0] == "compose run --rm migrate"
     assert all(line.startswith("compose run --rm migrate") for line in log)
+
+
+STAMP = "20261228T000000Z"
+
+
+def git(root, *arguments):
+    identity = ["-c", "user.name=Invented", "-c", "user.email=invented@example.invalid"]
+    command = [shutil.which("git"), "-C", str(root), *identity, *arguments]
+    result = subprocess.run(  # noqa: S603
+        command, check=True, text=True, capture_output=True, timeout=20
+    )
+    return result.stdout.strip()
+
+
+@pytest.fixture(params=["same schedule", "different schedule"])
+def failed_update(deployment, request):
+    """A real checkout on the new release of `main`, holding the owner's schedule and a backup."""
+    root, bin_dir = deployment
+    (bin_dir / "git").unlink()
+    private = (root / "schedules.toml").read_text()
+    commits = []
+    git(root, "init", "-q", "-b", "main")
+    for release in ("old", "new"):
+        differs = release == "new" and request.param == "different schedule"
+        (root / "release").write_text(f"built the {release} release\n")
+        (root / "schedules.toml").write_text("new public" if differs else "public")
+        git(root, "add", "release", "schedules.toml")
+        git(root, "commit", "-q", "-m", release)
+        commits.append(git(root, "rev-parse", "HEAD"))
+    origin = root / "origin.git"
+    git(root, "clone", "-q", "--bare", str(root), str(origin))
+    git(root, "remote", "add", "origin", str(origin))
+    (root / "schedules.toml").write_text(private)
+    (root / "schedules.toml").chmod(0o644)
+    backups = root / "backups"
+    backups.mkdir()
+    (backups / f"pre-update-{STAMP}.txt").write_text(f"{commits[0]}\ninvented-revision\n")
+    (backups / f"portfolio-{STAMP}.dump").write_text("the old data")
+    return deployment, *commits
+
+
+def filled_in(commands):
+    return commands.replace("YYYYMMDDTHHMMSSZ", STAMP)
+
+
+def assert_schedule_kept(root):
+    assert (root / "schedules.toml").read_text() == "private schedule"
+    assert (root / "schedules.toml").stat().st_mode & 0o777 == 0o644
+
+
+def test_rollback_returns_to_the_old_release_and_its_data(failed_update):
+    deployment, old, _ = failed_update
+    root = deployment[0]
+    every_block = filled_in(commands_in(guide_section(ROLLBACK)))
+    result, log = follow(deployment, [every_block], container="stopped-web")
+    # The images must come from the old release, or its database would meet the new code.
+    assert "built the old release" in log, result.stderr
+    assert "built the new release" not in log
+    assert git(root, "rev-parse", "HEAD") == old
+    assert_schedule_kept(root)
+    changes = [
+        "compose stop scheduler web backup",
+        "compose build migrate scheduler web",
+        "compose up -d --no-deps --wait db",
+        "--single-transaction",  # the reset
+        "pg_restore -U portfolio --single-transaction",
+        "compose run --rm migrate health",
+        "compose up -d --no-deps db backup scheduler web",
+    ]
+    positions = [next(n for n, line in enumerate(log) if text in line) for text in changes]
+    assert positions == sorted(set(positions))
+    assert "compose run --rm migrate" not in log
+    database = (root / "log.database").read_text()
+    assert database.index("DROP SCHEMA public CASCADE") < database.rindex("the old data")
+
+
+def test_rollback_after_a_failed_migrate_leaves_the_database_alone(failed_update):
+    deployment, old, _ = failed_update
+    text = guide_section(ROLLBACK)
+    numbers = re.search(r"Do steps 1 to (\d+), then (\d+) to (\d+)", text)
+    last, resume, end = map(int, numbers.groups())
+    steps = guide_steps(ROLLBACK)
+    assert end == len(steps)
+    chosen = [filled_in(step) for step in steps[:last] + steps[resume - 1 :]]
+    result, log = follow(deployment, chosen)
+    assert "before the update: invented-revision\nnow: invented-revision\n" in result.stdout
+    assert git(deployment[0], "rev-parse", "HEAD") == old
+    assert not (deployment[0] / "log.database").exists()
+    assert log.index("compose run --rm migrate health") < log.index(
+        "compose up -d --no-deps db backup scheduler"
+    )
+
+
+def test_rollback_changes_nothing_when_the_checkout_is_refused(failed_update):
+    deployment, _, new = failed_update
+    root = deployment[0]
+    (root / "release").write_text("an edit that git will not overwrite")
+    checkout = step_with("git checkout", ROLLBACK)
+    steps = [filled_in(step) for step in guide_steps(ROLLBACK)[: checkout + 1]]
+    result, log = follow(deployment, steps)
+    assert "old release ready" not in result.stdout
+    assert git(root, "rev-parse", "HEAD") == new
+    assert_schedule_kept(root)
+    # With the checkout refused, nothing later in the same block may touch the app.
+    assert "docker" not in guide_steps(ROLLBACK)[checkout]
+    assert "old release ready" in guide_steps(ROLLBACK)[checkout]
+
+
+@pytest.mark.parametrize("heading", [ROLLBACK, "Restoring"])
+def test_rollback_and_restore_reset_the_database_in_a_block_of_their_own(heading):
+    blocks = re.findall(r"^ *```sh\n(.*?)^ *```$", guide_section(heading), re.M | re.S)
+    resets = [block for block in blocks if "DROP SCHEMA" in block]
+    assert len(resets) == (heading == ROLLBACK), "the reset is written out once, in the rollback"
+    for block in resets:
+        assert block.count("docker compose") == 1
+    for block in blocks:
+        assert "git checkout" not in block or "docker" not in block
+
+
+def test_updating_again_after_a_rollback_records_the_old_release(failed_update):
+    deployment, old, new = failed_update
+    root = deployment[0]
+    follow(deployment, [filled_in(step) for step in guide_steps(ROLLBACK)])
+    first = first_update_steps()
+    text = guide_section(UPDATE_AGAIN)
+    assert "do steps 3 to 10 " in text and "at step 11" in text
+    result, _ = follow(deployment, [*first[2:10], *guide_steps(UPDATE_AGAIN), first[10]])
+    assert "back on main" in result.stdout, result.stderr
+    assert (root / "metadata").read_text().splitlines() == [old, "invented-revision"]
+    assert git(root, "branch", "--show-current") == "main"
+    assert git(root, "rev-parse", "HEAD") == new
+    assert_schedule_kept(root)
+
+
+def test_first_update_recovers_from_a_terminal_lost_during_the_download(deployment):
+    root = deployment[0]
+    save, fetch = step_with("cp schedules.toml ~/"), step_with("git restore schedules.toml")
+    steps = first_update_steps()
+    follow(deployment, [steps[save], "git restore schedules.toml"])
+    assert (root / "schedules.toml").read_text() == "public\n"
+    section = guide_section(FIRST_UPDATE)
+    advice = re.findall(
+        r"lost\s+the\s+terminal\s+during\s+step\s+11,.*?`(cp [^`]+)`", section, re.S
+    )
+    assert len(advice) == 2, "the advice belongs before the steps and in step 10"
+    for command in advice:
+        (root / "schedules.toml").write_text("public")
+        _, log = follow(deployment, [command, steps[fetch]])
+        assert "git pull --ff-only origin main" in log
+        assert_schedule_kept(root)
 
 
 def test_no_guide_block_starts_services_after_a_database_change():

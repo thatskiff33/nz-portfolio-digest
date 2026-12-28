@@ -78,7 +78,7 @@ user with sudo. Step 3 changes some of these files, so this is the only record o
   # authorized_keys files, the SSH server's settings, cron jobs and systemd timers.
   sudo sh -c '
     find / \( -path /proc -o -path /sys \) -prune -o -name "authorized_keys*" -print0 |
-      tar -czf - --exclude="ssh_host_*_key" --null -T - \
+      tar -czf - --exclude="ssh_host_*_key*" --null -T - \
         /etc/ssh /etc/crontab /etc/cron.* /var/spool/cron /etc/systemd \
         /root/.config/systemd /home/*/.config/systemd /var/lib/systemd/linger
   ' > ~/incident/access.tar.gz
@@ -88,7 +88,7 @@ user with sudo. Step 3 changes some of these files, so this is the only record o
 
 `Cannot stat` only means that this server does not have that file or folder. The last command
 must list your `authorized_keys` and `etc/ssh/sshd_config`. If it does not, do not start step 3.
-The server's private SSH host keys are left out of the copy on purpose.
+The server's own SSH host keys, and any renamed copies of them, are left out on purpose.
 
 Copy both `incident` folders to a USB stick or another computer, then keep them private: they
 can hold personal details. Never attach them to a GitHub issue.
@@ -160,7 +160,7 @@ With a leaked push URL, someone can hide a failure by reporting that all is well
 | Secret | Revoke the old one | Replace it | Recreate |
 | --- | --- | --- | --- |
 | `DEPLOY_SSH_KEY` | Delete its line from the deploy user's `~/.ssh/authorized_keys`, and from any other account that has it | Only if you use the [deployment action](DEPLOY.md#optional-sekreton-deployment-action): make a new key and give it to Sekreton, as in [Limit the key](DEPLOY.md#2-limit-the-key) | nothing |
-| `DEPLOY_KNOWN_HOSTS` (the server's own SSH host keys) | `sudo rm /etc/ssh/ssh_host_*` | `sudo ssh-keygen -A`, restart SSH, then update the secret in Sekreton. Your own computers will warn once that the key changed | nothing |
+| `DEPLOY_KNOWN_HOSTS` (the server's own SSH host keys) | `sudo rm /etc/ssh/ssh_host_*` | `sudo ssh-keygen -A`, restart SSH, then update the secret in Sekreton. Your own computers then refuse to connect, with `Host key verification failed`: on each one, remove the old entry with `ssh-keygen -R <address>` | nothing |
 | Your own SSH keys that can sign in to the server | **Not until the new key works:** see [below](#changing-your-own-ssh-key). Then delete their lines from `authorized_keys` here and on every other machine that trusts them | Make a new key on a computer you trust, then add and test it first | nothing |
 | Any private key or token stored on the server, such as one for GitHub | Delete it at the provider | Only if the server really needs it: this app does not | nothing |
 | Off-site backup decryption key | It cannot be revoked. Old copies can always be read with the old key, so delete them from the off-site store once new ones exist | Make a new key away from the server, then encrypt fresh copies with it: see [Encrypted off-site copies](DEPLOY.md#encrypted-off-site-copies) | nothing |
@@ -182,12 +182,15 @@ not a secret.
 1. On a computer you trust, make the key: `ssh-keygen -t ed25519 -f ~/.ssh/<new-key>`.
 2. At the server's keyboard, add the contents of `<new-key>.pub` to your own
    `~/.ssh/authorized_keys` as a new line. A USB stick saves typing it. Delete nothing yet.
-3. From that computer, test that the new key signs in by itself:
+3. From that computer, test that the new key signs in by itself. `-F none` ignores that computer's
+   SSH settings, which could offer the old key instead:
 
    ```sh
-   ssh -o IdentitiesOnly=yes -o PasswordAuthentication=no -i ~/.ssh/<new-key> <you>@<server's home network address>
+   ssh -F none -o IdentitiesOnly=yes -o PasswordAuthentication=no -i ~/.ssh/<new-key> <you>@<server's home network address>
    ```
 
+   If it warns `Identity file ... not accessible`, it did not use the new key, even if it signs in.
+   Correct the file name and test again.
 4. Only once that has signed in, delete the old keys' lines.
 
 **If the server is unplugged, you cannot test yet.** Do 1 and 2 now, leave the old lines in place,
@@ -296,7 +299,9 @@ and in each provider account you changed in step 3.
    still in `authorized_keys`, [test the new key and delete them](#changing-your-own-ssh-key) now,
    before anything else. Then install operating system updates.
 2. Rejoin Tailscale with `sudo tailscale up`. Sign in with your own account, not with a saved
-   key. Check that your new SSH key signs in from another computer. Only then take the keyboard
+   key. Check that your new SSH key signs in from another computer, with the same test but the
+   server's Tailscale address. Then delete any old lines still in `authorized_keys`: if
+   SSH answers only over Tailscale, the test in step 1 could not work. Only then take the keyboard
    and screen away.
 3. Put the replacements from step 3 in `.env`, and
    [change the database passwords](#changing-the-database-passwords) to match. A database made

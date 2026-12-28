@@ -52,7 +52,7 @@ def test_evidence_is_saved_before_the_files_it_covers_are_changed():
     ):
         assert source in save, source
     # The server's private keys must not end up in the folder that gets copied around.
-    assert '--exclude="ssh_host_*_key"' in save
+    assert '--exclude="ssh_host_*_key*"' in save
 
 
 def test_owner_cannot_be_locked_out_by_following_the_steps():
@@ -60,5 +60,10 @@ def test_owner_cannot_be_locked_out_by_following_the_steps():
     cut_off = runbook.split("\n## 1. ")[1].split("\n## 2. ")[0]
     assert cut_off.index("keyboard and screen") < cut_off.index("Unplug its network cable")
     own_key = runbook.split("\n### Changing your own SSH key\n")[1].split("\n### ")[0]
-    order = [own_key.index(text) for text in ("ssh-keygen", ".pub`", "ssh -o", "delete the old")]
+    order = [own_key.index(text) for text in ("ssh-keygen", ".pub`", "ssh -F", "delete the old")]
     assert order == sorted(order)
+    # Otherwise the computer's own SSH settings can offer the old key, and the test proves nothing.
+    assert "ssh -F none -o IdentitiesOnly=yes" in own_key
+    # Where SSH answers only over Tailscale, the old lines can only go once it is back.
+    rejoin = runbook.split("tailscale up")[1].split("\n3. ")[0]
+    assert "delete any old lines" in rejoin

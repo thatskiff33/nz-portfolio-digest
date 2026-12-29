@@ -3,7 +3,10 @@
 The app runs as its own Docker Compose project, `portfolio-digest`, with its own Postgres
 container. It is fully separate from anything else on the server, including any existing
 Postgres 18. The dashboard publishes only a loopback or Tailscale host port; the database
-is not published.
+is not published. It needs Docker Engine 28.0.0 or later: see
+[Container networks](#container-networks).
+
+If a key may have been stolen or the server broken into, go to [INCIDENT.md](INCIDENT.md).
 
 ## First install
 
@@ -308,7 +311,7 @@ If migrating SMTP settings from the standalone year-end timer used before Novemb
 `MAIL_FROM` and `SMTP_RECIPIENT` to `MAIL_OWNER`. Retain the host, port and authentication
 settings, then remove the two obsolete variables. The annual systemd units have been
 removed; the deploy script disables an installed legacy year-end timer before restarting
-the scheduler. On a manual upgrade, run the disable commands above.
+the scheduler. The [first update](#first-update-to-separate-networks) by hand has a step for it.
 
 Annual catch-up retains the due occurrence's tax year, even if the scheduler restarts
 in a later year. Delivery continues after a failed portfolio and records each successful
@@ -344,126 +347,537 @@ Keep database backups and any separately exported logs private as well.
 
 ## Updating
 
-Keep the pre-update dump and its release metadata together. First record the current
-commit and database revision, then take a fresh backup before updating code. Run each
-step only if the previous one succeeded. On migration or health failure, leave scheduler
-and web stopped and use the rollback procedure below.
+Once a server has separate container networks, every update by hand is the three steps below.
+To find out, run `docker network ls`. If it lists `portfolio-digest_default`, do
+[First update to separate networks](#first-update-to-separate-networks) instead, once. If the last
+update was rolled back, use [Updating again after a rollback](#updating-again-after-a-rollback).
 
-```sh
-cd ~/portfolio-digest
-previous_release=$(git rev-parse HEAD)
-previous_revision=$(docker compose exec -T db psql -U portfolio -d portfolio -Atc \
-  'SELECT version_num FROM alembic_version')
-docker compose run --rm backup --once            # stop unless it prints "backup: wrote"
-# Write private metadata beside the new dump, including its filename from that output.
-# Substitute the actual dump filename and BACKUP_DIR if configured differently.
-(
-  umask 077
-  printf '%s\n%s\n' "$previous_release" "$previous_revision" > backups/portfolio-YYYYMMDDTHHMMSSZ.release.txt
-)
-```
+1. If you use the Akahu timer, stop it, so that a sync cannot start halfway through:
 
-Detect dashboard use before stopping anything. An existing container, even when stopped,
-or a non-empty password in the server's `.env` enables it. Read the file as data, never
-source it or print its contents. This is the same detection used by `scripts/deploy.sh`:
+    ```sh
+    systemctl --user stop portfolio-digest-akahu.timer
+    ```
 
-```sh
-web_enabled=false
-web_container=$(docker compose ps --all --quiet web)
-if [ -n "$web_container" ]; then
-    web_enabled=true
-elif [ -f .env ] && awk '
-    /^[[:space:]]*(export[[:space:]]+)?DASHBOARD_PASSWORD[[:space:]]*=/ {
-        value = $0
-        sub(/^[^=]*=[[:space:]]*/, "", value)
-        sub(/[[:space:]]+$/, "", value)
-        quote = substr(value, 1, 1)
-        if (quote == "\042" || quote == "\047") {
-            value = substr(value, 2)
-            end = index(value, quote)
-            if (end) value = substr(value, 1, end - 1)
-        } else {
-            sub(/[[:space:]]+#.*/, "", value)
-            if (value ~ /^#/) value = ""
+2. Run the update, as the user that owns the checkout:
+
+    ```sh
+    cd ~/portfolio-digest
+    scripts/server-update.sh && echo "update finished"
+    ```
+
+    It must end with `update finished`. If it does not, read the last lines. A failure in
+    `migrate` or its health check leaves scheduler and web stopped: use
+    [Failed-migration rollback](#failed-migration-rollback). If `docker compose ps` still shows
+    the scheduler running, nothing was stopped: fix the cause and run the script again.
+
+3. Start the Akahu timer again, only if the update finished:
+
+    ```sh
+    systemctl --user start portfolio-digest-akahu.timer
+    ```
+
+Always use the script rather than typing its commands. It takes a lock, so two updates cannot
+overlap, and commands typed by hand do not take that lock. It also takes the backup, saves the
+release details beside it as `pre-update-<time>.txt`, keeps your private `schedules.toml`, and
+retires the old year-end timer. Afterwards, add any newly documented schedule entries.
+
+### First update to separate networks
+
+Do this once, on a server set up when every container shared one network. It cannot be done
+with `scripts/server-update.sh`, because the server does not have that script yet.
+
+**Read this page on GitHub, not on the server.** The server's copy is still the old one until
+step 11.
+
+Sign in as the user that owns `~/portfolio-digest` and stay in one terminal. Paste one block at
+a time, and go on only when you see what the step describes. No container is stopped before
+step 13, so if an earlier step fails the app is still running: start the Akahu timer again
+(step 19) and look into it.
+
+If you lose the terminal, run `cd ~/portfolio-digest` in a new one. Up to step 8, start again from
+step 6. After that, run step 9 again and carry on where you were. If you lost the terminal during
+step 11, the saved copy is the right one: run `cp ~/schedules.toml.private schedules.toml`, then
+step 11 again.
+
+1. **Check the version of Docker.**
+
+    ```sh
+    docker version --format '{{.Server.Version}}'
+    ```
+
+    You should see 28.0.0 or higher. If it is lower, upgrade Docker first, which restarts every
+    container on the server, then begin again. [Container networks](#container-networks) says
+    why.
+
+2. **Check that the server is ready.**
+
+    ```sh
+    cd ~/portfolio-digest
+    docker network ls --filter name=portfolio-digest_default
+    git branch --show-current
+    git status --short
+    ```
+
+    You should see a line naming `portfolio-digest_default`, then `main`, then either nothing or
+    ` M schedules.toml`. If the network is missing, this update is already done: use the steps
+    in [Updating](#updating). If another file is listed, find out why before going on.
+
+3. **See which timers are installed.**
+
+    ```sh
+    systemctl --user list-unit-files 'portfolio-digest-*'
+    ```
+
+    `0 unit files listed` means there are none: skip steps 4, 5 and 19.
+
+4. **Stop the Akahu timer, if step 3 listed it,** so that a sync cannot start halfway through.
+
+    ```sh
+    systemctl --user stop portfolio-digest-akahu.timer
+    systemctl --user is-active portfolio-digest-akahu.timer portfolio-digest-akahu.service
+    ```
+
+    You should see `inactive` twice. `failed` on the second line is also fine: it is about an
+    earlier sync. `activating` means a sync is running, so wait and run the second line again.
+    If the server restarts before step 19, the timer comes back, so stop it again.
+
+5. **Retire the old year-end timer, if step 3 listed it.** The scheduler container does its job
+    now, so it is not started again.
+
+    ```sh
+    systemctl --user disable --now portfolio-digest-year-end.timer
+    rm -f ~/.config/systemd/user/portfolio-digest-year-end.service \
+      ~/.config/systemd/user/portfolio-digest-year-end.timer
+    systemctl --user daemon-reload
+    systemctl --user list-unit-files 'portfolio-digest-*'
+    ```
+
+    The list should no longer show `portfolio-digest-year-end`. If it shows
+    `portfolio-digest-prices.timer`, turn that off too, with
+    `systemctl --user disable --now portfolio-digest-prices.timer`.
+
+6. **Note the release and database revision you are on.**
+
+    ```sh
+    previous_release=$(git rev-parse HEAD)
+    previous_revision=$(docker compose exec -T db psql -U portfolio -d portfolio -Atc \
+      'SELECT version_num FROM alembic_version' </dev/null)
+    echo "release: $previous_release, database: $previous_revision"
+    ```
+
+    You should see a code after each name. If either is blank, stop.
+
+7. **Take a backup.**
+
+    ```sh
+    docker compose run --rm backup --once
+    ```
+
+    You should see `backup: wrote /backups/portfolio-<time>.dump`. Stop if you do not.
+
+8. **Save the codes from step 6 beside that backup.** A rollback needs both.
+
+    ```sh
+    printf '%s\n%s\n' "$previous_release" "$previous_revision" |
+      docker compose run --rm -T --entrypoint sh backup -c '
+        umask 077
+        newest=$(ls -t /backups/portfolio-*.dump | head -n 1)
+        cat > "${newest%.dump}.release.txt"
+        ls "${newest%.dump}.release.txt"
+      '
+    ```
+
+    You should see the name of the backup from step 7, ending in `.release.txt`.
+
+9. **Check whether you use the dashboard.** An existing container, even a stopped one, or a
+    password in `.env` means yes. This reads `.env` without running or printing it, in the same
+    way as `scripts/server-update.sh`.
+
+    ```sh
+    web_enabled=false
+    web_container=$(docker compose ps --all --quiet web)
+    if [ -n "$web_container" ]; then
+        web_enabled=true
+    elif [ -f .env ] && awk '
+        /^[[:space:]]*(export[[:space:]]+)?DASHBOARD_PASSWORD[[:space:]]*=/ {
+            value = $0
+            sub(/^[^=]*=[[:space:]]*/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            quote = substr(value, 1, 1)
+            if (quote == "\042" || quote == "\047") {
+                value = substr(value, 2)
+                end = index(value, quote)
+                if (end) value = substr(value, 1, end - 1)
+            } else {
+                sub(/[[:space:]]+#.*/, "", value)
+                if (value ~ /^#/) value = ""
+            }
+            enabled = length(value) > 0
         }
-        enabled = length(value) > 0
-    }
-    END { exit !enabled }
-' .env; then
-    web_enabled=true
-fi
-```
+        END { exit !enabled }
+    ' .env; then
+        web_enabled=true
+    fi
+    echo "web_enabled=$web_enabled"
+    ```
 
-Preserve the private `schedules.toml` before a fast-forward update, as the deploy script
-does. Restore the private copy afterwards and add any newly documented schedule entries.
-Keep this copy outside git with owner-only access.
+    You should see `web_enabled=true` if you use the dashboard, and `web_enabled=false` if not.
 
-```sh
-# After preserving schedules.toml:
-git restore schedules.toml
-git pull --ff-only origin main
-# Restore the private schedules.toml now.
-# The scheduler runs as uid 10001 and must be able to read this file.
-chmod 0644 schedules.toml
-set -- migrate scheduler
-if [ "$web_enabled" = true ]; then set -- "$@" web; fi
-docker compose build "$@"
-docker compose stop scheduler web
-docker compose run --rm migrate
-docker compose run --rm migrate health
-# Only after both commands succeeded:
-set -- db backup scheduler
-if [ "$web_enabled" = true ]; then set -- "$@" web; fi
-docker compose up -d --no-deps "$@"
-```
+10. **Save your private schedule** outside the checkout, where only you can read it.
 
-Disable any legacy year-end timer using the commands under
-[the shared schedule](#shared-price-and-report-schedule) before migration. Also stop the
-Akahu timer during maintenance if installed; restart it only after health passes.
+    ```sh
+    test -e ~/schedules.toml.private || (umask 077; cp schedules.toml ~/schedules.toml.private)
+    cmp schedules.toml ~/schedules.toml.private && echo "schedule saved"
+    ```
+
+    You should see `schedule saved`. If it says the files differ, a saved copy was already there
+    and has been left alone. If you lost the terminal during step 11, the saved copy is the right
+    one: run `cp ~/schedules.toml.private schedules.toml`, then step 11 again. Otherwise work out
+    which file has your settings, move the older copy out of the way, and run this step again.
+
+11. **Get the new release, then put your schedule back.** This does nothing unless step 10
+    worked, and puts your schedule back even if the download fails. The scheduler runs as another
+    user, so it needs mode `0644` to read the file.
+
+    ```sh
+    if cmp schedules.toml ~/schedules.toml.private; then
+      git restore schedules.toml && git pull --ff-only origin main
+      cp ~/schedules.toml.private schedules.toml && chmod 0644 schedules.toml
+    fi
+    ls scripts/server-update.sh
+    git diff --stat
+    ```
+
+    You should see a list of changed files, then `scripts/server-update.sh`. After that comes
+    `schedules.toml` if yours differs from the repository's, and nothing else. If it says that
+    the files differ, nothing was downloaded: go back to step 10. If it only says
+    `No such file or directory`, the download failed: fix that and run this step again.
+
+    `git diff schedules.toml` shows the differences. Lines starting with `-` are only in the
+    repository's version. Add any schedule there that yours is missing.
+
+12. **Build the new images.** The app keeps running while this works.
+
+    ```sh
+    set -- migrate scheduler
+    if [ "$web_enabled" = true ]; then set -- "$@" web; fi
+    docker compose build "$@" && echo "build finished"
+    ```
+
+    You should see `build finished`. If not, stop here: the old containers are still running.
+
+13. **Stop the scheduler and dashboard.** The dashboard is unavailable from here to step 16.
+
+    ```sh
+    docker compose stop scheduler web && echo "stopped"
+    ```
+
+    You should see `stopped`.
+
+14. **Move the database to its new network.** It restarts once. `migrate` cannot reach it until
+    this is done.
+
+    ```sh
+    docker compose up -d --no-deps --wait db && echo "database ready"
+    ```
+
+    You should see `database ready`.
+
+15. **Update the database and check it.**
+
+    ```sh
+    docker compose run --rm migrate && docker compose run --rm migrate health
+    ```
+
+    You should see `Database is at revision ...`, then a last line starting with
+    `OK: portfolio-digest`. **If you do not, stop. Do not do step 16.** Leave the scheduler and
+    dashboard stopped and use [Failed-migration rollback](#failed-migration-rollback).
+
+16. **Start everything, only if step 15 ended with `OK`.**
+
+    ```sh
+    set -- db backup scheduler
+    if [ "$web_enabled" = true ]; then set -- "$@" web; fi
+    docker compose up -d --no-deps "$@" && echo "started"
+    ```
+
+    You should see `started`. After a minute, `docker compose ps` should say `healthy` beside
+    `db`, `backup`, `scheduler` and, if you use it, `web`.
+
+17. **Check the networks.**
+
+    ```sh
+    scripts/check-compose-networks.sh
+    ```
+
+    You should see five lines starting with `ok:`. If any says `FAILED`, leave the app running,
+    look into that line, and do not do step 20 until it is fixed.
+
+18. **Open the dashboard,** if you use it, at its usual address. You have to sign in again,
+    because the restart ended every session.
+
+19. **Start the Akahu timer again,** if you stopped it in step 4.
+
+    ```sh
+    systemctl --user start portfolio-digest-akahu.timer
+    systemctl --user is-active portfolio-digest-akahu.timer
+    ```
+
+    You should see `active`. If the update ran past 03:15, the missed sync starts straight away.
+
+20. **Remove the old network,** and first the stopped `migrate` container that may still point
+    to it.
+
+    ```sh
+    docker compose rm -f migrate && docker network rm portfolio-digest_default
+    ```
+
+    You should see `portfolio-digest_default` on the last line. `No stopped containers` before it
+    is fine. If Docker says the network is still in use,
+    `docker network inspect portfolio-digest_default` names the container that is using it.
+
+21. **Delete the saved schedule** once `schedules.toml` is how you want it.
+
+    ```sh
+    rm ~/schedules.toml.private
+    ```
+
+    You should see nothing. The update is finished. From now on, use the steps in
+    [Updating](#updating).
+
+If you ever stop the app, bring it back with `docker compose up -d db backup scheduler`, adding
+`web` if you use the dashboard. Do not use `docker compose start`: it needs a finished `migrate`
+container, which step 20 removes and `up` makes again.
 
 ### Failed-migration rollback
 
-A code checkout alone cannot roll back a database schema. Keep scheduler, web, backup
-and any Akahu timer stopped. Use the recorded previous commit and the pre-update dump.
-Do not use `git pull` during rollback or recovery: it selects newer code that may not
-match the saved schema. Preserve the private schedule around each checkout and restore
-its mode to `0644` so the scheduler can read it.
+Use this when an update stopped at `migrate` or at the health check after it. It returns the
+server to the release it was on. Which steps you need depends on what failed:
 
-If `migrate` itself failed, its database transaction rolled back: check out and rebuild
-the previous release, skip the schema reset and dump restore below, then run health
-before restarting services. A restore is needed when migration committed successfully
-but health or a later check failed and you must return to the pre-update schema.
+- **`migrate` itself failed**, so you never saw `Database is at revision`. Its change was undone
+  and your data is as it was. Do steps 1 to 9, then 13 to 15. Do not reset the database.
+- **`migrate` finished, but the health check failed.** The database has changed, and the old
+  release cannot use it, so the backup from before the update has to go back. Do every step.
 
-For a restore, reset `public` first. Newer migrations can add foreign keys from tables
-absent in the dump, which prevents `pg_restore --clean --if-exists` from dropping the
-older tables. The reset removes all current objects in `public`, then restores ownership
-and grants for `portfolio`. Only do this with a verified pre-update dump available.
+Step 9 checks which of these it was. Paste one block at a time, and go on only when you see what
+the step describes. If you lose the terminal, run `cd ~/portfolio-digest` in a new one, do steps 4
+and 5 again, then carry on where you were.
 
-```sh
-docker compose stop scheduler web backup
-git checkout "$previous_release"
-set -- migrate scheduler
-if [ "$web_enabled" = true ]; then set -- "$@" web; fi
-docker compose build "$@"
-docker compose exec -T db psql -U portfolio -d portfolio -v ON_ERROR_STOP=1 --single-transaction <<'SQL'
-DROP SCHEMA public CASCADE;
-CREATE SCHEMA public AUTHORIZATION portfolio;
-REVOKE ALL ON SCHEMA public FROM PUBLIC;
-GRANT ALL ON SCHEMA public TO portfolio;
-SQL
-docker compose exec -T db pg_restore -U portfolio --single-transaction \
-  -d portfolio < backups/portfolio-YYYYMMDDTHHMMSSZ.dump
-docker compose run --rm migrate health
-# Only after restore and health succeed, without running migrate:
-set -- db backup scheduler
-if [ "$web_enabled" = true ]; then set -- "$@" web; fi
-docker compose up -d --no-deps "$@"
-```
+Do not use `git pull` or run `migrate` during a rollback: both move to newer code or a newer
+database, which may not match the backup.
 
-Use the metadata file to recover `previous_release` in a new shell. The schema reset
-and restore are separate transactions. If restore fails after the reset, `public` stays
-empty; leave writers stopped, investigate and repeat the restore. Do not restart services
-against an empty or uncertain schema.
+1. **Stop the Akahu timer,** if you use it.
+
+    ```sh
+    systemctl --user stop portfolio-digest-akahu.timer
+    ```
+
+    You should see nothing.
+
+2. **Stop everything that uses the database.**
+
+    ```sh
+    cd ~/portfolio-digest
+    docker compose stop scheduler web backup && echo "stopped"
+    ```
+
+    You should see `stopped`.
+
+3. **Find the notes and the backup from just before the update.** If `BACKUP_DIR` in `.env` is
+   another folder, use that instead of `backups` here and in step 4.
+
+    ```sh
+    ls -t backups/*.txt backups/*.dump | head
+    ```
+
+    You should see the newest files first. The notes end in `.release.txt` if you did the first
+    update by hand, or are called `pre-update-<time>.txt` if you ran the script. If you tried
+    the update more than once, use the files from the first try since the app last ran
+    properly: later ones may describe the release that failed. If you have rolled back before,
+    that means the first try after that rollback. Files from before it are too old, and would
+    lose everything added since.
+
+4. **Set the release and the backup to go back to.** Put the two real file names in the first
+   two lines before pasting this.
+
+    ```sh
+    notes=backups/pre-update-YYYYMMDDTHHMMSSZ.txt
+    dump=backups/portfolio-YYYYMMDDTHHMMSSZ.dump
+    previous_release=$(sed -n 1p "$notes")
+    previous_revision=$(sed -n 2p "$notes")
+    echo "release: $previous_release, database: $previous_revision"
+    ls "$dump"
+    ```
+
+    You should see a code after each name, then the name of the backup. If a code is blank or the
+    backup is not found, correct the file names and paste it again. The script's notes name their
+    backup on the line `backup: wrote`. The backup for a `.release.txt` file has the same time in
+    its name.
+
+5. **Check whether you use the dashboard.**
+
+    ```sh
+    web_enabled=false
+    if [ -n "$(docker compose ps --all --quiet web)" ]; then web_enabled=true; fi
+    echo "web_enabled=$web_enabled"
+    ```
+
+    You should see `web_enabled=true` if you use the dashboard, and `web_enabled=false` if not.
+    If it is wrong, type the right one, such as `web_enabled=true`.
+
+6. **Look for a saved copy of your schedule.** Step 7 uses one if it is there.
+
+    ```sh
+    cmp schedules.toml ~/schedules.toml.private
+    ```
+
+    You should see nothing, or `No such file or directory`. If it says the files differ, **do not
+    go on until you have looked at both and chosen one,** because step 7 uses the saved copy. If
+    `schedules.toml` has your settings and the saved copy is out of date, delete that copy with
+    `rm ~/schedules.toml.private`. If you lost the terminal during step 7, the saved copy is the
+    right one: leave it.
+
+7. **Go back to the old release, keeping your schedule.** The first two lines keep a second copy
+   of the schedule as it was before this step, with the date and time in its name. Running the
+   step again makes another copy and leaves the earlier ones alone.
+
+    ```sh
+    kept=~/schedules.toml.before-rollback-$(date -u +%Y%m%dT%H%M%SZ)
+    test -e "$kept" || (umask 077; cp schedules.toml "$kept")
+    test -s ~/schedules.toml.private || (umask 077; cp schedules.toml ~/schedules.toml.private)
+    test -s ~/schedules.toml.private && git restore schedules.toml && git checkout "$previous_release" && echo "old release ready"
+    test -s ~/schedules.toml.private && cp ~/schedules.toml.private schedules.toml && chmod 0644 schedules.toml
+    ```
+
+    You should see `old release ready`. Git also says `detached HEAD`, which is expected, and may
+    list `schedules.toml`. **If you do not see `old release ready`, stop.** You are still on the
+    new release, with your schedule in place. Fix what the error describes, then run this step
+    again. If the schedule could not be copied, git changes nothing.
+
+8. **Build the old release.**
+
+    ```sh
+    set -- migrate scheduler
+    if [ "$web_enabled" = true ]; then set -- "$@" web; fi
+    docker compose build "$@" && echo "build finished"
+    ```
+
+    You should see `build finished`.
+
+9. **Start the database as the old release had it, and see whether it was changed.**
+
+    ```sh
+    docker compose up -d --no-deps --wait db && echo "database ready"
+    echo "before the update: $previous_revision"
+    echo "now: $(docker compose exec -T db psql -U portfolio -d portfolio -Atc \
+      'SELECT version_num FROM alembic_version' </dev/null)"
+    ```
+
+    You should see `database ready`, then two codes. **If they are the same,** the database was
+    not changed: go straight to step 13. **If they differ,** go on to step 10. If there is no code
+    after `now:`, stop and read the error, unless you have already done step 11: then the
+    database is empty, so go on to step 10.
+
+10. **Check that the whole backup can be read,** before anything is deleted. Do not use
+    `pg_restore --list` for this: it reads only the start, so it accepts a file that was cut short.
+
+    ```sh
+    docker compose exec -T db pg_restore -f /dev/null < "$dump" && echo "backup can be read"
+    ```
+
+    You should see `backup can be read`. **If you do not, stop. Do not do step 11.**
+
+11. **Empty the database.** This deletes everything in it, so that step 12 can put the backup
+    back. `pg_restore --clean` is not enough, because newer tables that are missing from the
+    backup can block it.
+
+    ```sh
+    docker compose exec -T db psql -U portfolio -d portfolio -v ON_ERROR_STOP=1 --single-transaction <<'SQL'
+    DROP SCHEMA public CASCADE;
+    CREATE SCHEMA public AUTHORIZATION portfolio;
+    REVOKE ALL ON SCHEMA public FROM PUBLIC;
+    GRANT ALL ON SCHEMA public TO portfolio;
+    SQL
+    ```
+
+    You should see `DROP SCHEMA`, `CREATE SCHEMA`, `REVOKE` and `GRANT`, perhaps after a notice.
+    The database is now empty: do not start any other service until step 13 ends with `OK`.
+
+12. **Put the backup back.**
+
+    ```sh
+    docker compose exec -T db pg_restore -U portfolio --single-transaction \
+      -d portfolio < "$dump" && echo "backup restored"
+    ```
+
+    You should see `backup restored`. If it says `already exists`, the backup is already back: go
+    to step 13. After any other error the database is still empty, because a failed restore leaves
+    nothing behind. Fix the cause and run this step again.
+
+13. **Check the database with the old release.**
+
+    ```sh
+    docker compose run --rm migrate health
+    ```
+
+    You should see a last line starting with `OK: portfolio-digest`. **If you do not, stop. Do
+    not do step 14.** Ignore its advice to run `migrate`, and go back to step 9. If it fails again
+    with the same message, the notes from step 3 are from the wrong try: do steps 3, 4, 7, 8 and 9
+    again with the right ones, then go where step 9 says.
+
+14. **Start everything, only if step 13 ended with `OK`.**
+
+    ```sh
+    set -- db backup scheduler
+    if [ "$web_enabled" = true ]; then set -- "$@" web; fi
+    docker compose up -d --no-deps "$@" && echo "started"
+    ```
+
+    You should see `started`. After a minute, `docker compose ps` should say `healthy` beside
+    `db`, `backup`, `scheduler` and, if you use it, `web`. If the old release is from before
+    [separate networks](#container-networks), all the services share one network again.
+
+15. **Finish off.** Delete every saved schedule once `schedules.toml` is how you want it, and start
+    the Akahu timer again if you stopped it in step 1. If your settings are missing from
+    `schedules.toml`, look in the copies from step 7 before you delete them:
+    `ls ~/schedules.toml.before-rollback-*` lists them, oldest first.
+
+    ```sh
+    rm ~/schedules.toml.private ~/schedules.toml.before-rollback-*
+    systemctl --user start portfolio-digest-akahu.timer    # only if you use it
+    ```
+
+    You should see nothing. The server is back on the old release. To update it later, follow
+    the next section.
+
+### Updating again after a rollback
+
+After a rollback the server is on the old release and not on `main`, so `scripts/server-update.sh`
+is missing or stops without doing anything, and step 2 of the
+[first update](#first-update-to-separate-networks) shows a blank where it should say `main`. Wait
+until the cause of the failure is fixed on `main`. Then open a terminal, run
+`cd ~/portfolio-digest` and, whether or not the server already has separate networks, do steps 3
+to 10 of the first update by hand. Do them before anything below, so that step 6 records the old
+release, which is the one to come back to if this update fails too. Stay in the same terminal,
+then:
+
+1. **Go back to `main`, keeping your schedule.**
+
+    ```sh
+    if cmp schedules.toml ~/schedules.toml.private; then
+      git restore schedules.toml && git checkout main && echo "back on main"
+      cp ~/schedules.toml.private schedules.toml && chmod 0644 schedules.toml
+    fi
+    ```
+
+    You should see `back on main`. **If you do not, stop.** Your schedule is in place. Fix what git
+    describes, then run this step again. If you lost the terminal during this step, the saved
+    copy is the right one: run `cp ~/schedules.toml.private schedules.toml`, then this step again.
+
+2. **Carry on at step 11 of the first update,** and do the rest of its steps. Skip step 20 if
+   `docker network ls` does not list `portfolio-digest_default`.
+
+From then on, use the steps in [Updating](#updating) again.
 
 ## Backups
 
@@ -524,13 +938,31 @@ Select the release recorded with the dump and verify that its Alembic head match
 restored revision. If metadata is missing, use the isolated restore's `alembic_version`
 and release history to identify a compatible release; never infer it from the filename.
 Use a separate maintenance window for checking out that release, with scheduler, web,
-backup and any Akahu timer stopped and the private schedule preserved. Rebuild `migrate`,
-then run health against only the scratch database. This override reuses the private
-container credentials without putting a password in arguments or output:
+backup and any Akahu timer stopped. First note where the server is now, and set the release
+to test:
 
 ```sh
-git checkout <matching-release-commit>
+original=$(git branch --show-current)
+original=${original:-$(git rev-parse HEAD)}
+previous_release=<matching-release-commit>
+echo "to get back: $original"
+```
+
+You should see `main`, or a long code if the server was rolled back. Write it down. Then do
+steps 6 and 7 of the [rollback](#failed-migration-rollback), which keep your private schedule.
+**Go on only if you see `old release ready`.** Here and below, where the rollback's steps 7, 8 and
+15 say "old release", they mean the release being checked out.
+
+If you lose the terminal before `old release ready`, run `cd ~/portfolio-digest` in a new one and
+type only the `previous_release=` line again, not the whole block: the block would note the
+release being tested as the place to go back to. Then do steps 6 and 7 again.
+
+Rebuild `migrate`, then run health against only the scratch database. This override reuses the
+private container credentials without putting a password in arguments or output:
+
+```sh
 docker compose build migrate
+docker compose up -d --no-deps --wait db         # on that release's network
 docker compose run --rm --entrypoint python migrate -c '
 import os
 from sqlalchemy.engine import make_url
@@ -544,55 +976,63 @@ docker compose exec -T db psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
 ```
 
 Do not migrate the scratch database before health: that would conceal a release mismatch.
-Return to the original release and rebuild its images before resuming services. If any
-step fails, inspect it and remove the scratch database once finished. Leave production
-writers stopped until their own release and health are verified.
+If any step fails, inspect it and remove the scratch database once finished.
+
+Then go back to where the server was. If you lost the terminal, first run
+`cd ~/portfolio-digest`, and type `original=` followed by what you wrote down:
+
+```sh
+test -e ~/schedules.toml.private && git restore schedules.toml && git checkout "$original" && echo "back where it was"
+test -e ~/schedules.toml.private && cp ~/schedules.toml.private schedules.toml && chmod 0644 schedules.toml
+```
+
+If this prints nothing at all, there is no saved copy. The `schedules.toml` in the folder is then
+the only one, so leave it alone and do not run `git restore` by hand. This happens if you have
+already finished step 15, when nothing is left to do, or if you skipped steps 6 and 7, when the
+server never moved: carry on with the steps below.
+
+Otherwise, **go on only if you see `back where it was`.** If you are about to restore a backup, go
+to [Restoring](#restoring) now. If not, do steps 5, 8, 9 and 13 to 15 of the rollback, which
+rebuild, check and start the release now checked out. In step 9 you only need `database ready`:
+ignore the codes, and go to step 13. Leave production writers stopped until step 13 ends with `OK`.
 
 ## Restoring
 
-First detect optional dashboard use with the snippet in [Updating](#updating). Stop
-scheduler, web and backup, and any installed Akahu timer, before restoring. Check out
-and rebuild the release matching the dump's Alembic revision, preserving the private
-schedule. Do not use `git pull`. For dumps without release metadata, first use
-[Test a restore](#test-a-restore) to identify a matching release.
+This puts a backup back outside an update, for example after losing data. You need a backup and
+the release that matches it. If the backup has no notes beside it, first use
+[Test a restore](#test-a-restore) to identify that release.
 
-Reset `public` before restoring, using the same ownership and grants as first install.
-This removes newer objects and foreign keys that are absent from the dump. Have a verified
-dump available before running this destructive reset. The reset commits separately:
-`--single-transaction` rolls back a failed restore, but leaves the schema empty after
-the reset. Leave writers stopped if either step fails. Restore as
-`portfolio`, which owns the dump's objects, so the dump cannot run with superuser rights.
-Run each command only after the preceding one succeeds. `--no-deps` prevents Compose
-from starting the one-off migration service again after health has passed:
+Follow [Failed-migration rollback](#failed-migration-rollback) from step 1 to step 15, with these
+differences:
 
-```sh
-docker compose stop scheduler web backup
-git checkout <matching-release-commit>
-set -- migrate scheduler
-if [ "$web_enabled" = true ]; then set -- "$@" web; fi
-docker compose build "$@"
-docker compose up -d --wait db
-docker compose exec -T db psql -U portfolio -d portfolio -v ON_ERROR_STOP=1 --single-transaction <<'SQL'
-DROP SCHEMA public CASCADE;
-CREATE SCHEMA public AUTHORIZATION portfolio;
-REVOKE ALL ON SCHEMA public FROM PUBLIC;
-GRANT ALL ON SCHEMA public TO portfolio;
-SQL
-docker compose exec -T db pg_restore -U portfolio --single-transaction \
-  -d portfolio < backups/portfolio-YYYYMMDDTHHMMSSZ.dump
-docker compose run --rm migrate health
-# Only after health succeeds; do not migrate the restored schema forward:
-set -- db backup scheduler
-if [ "$web_enabled" = true ]; then set -- "$@" web; fi
-docker compose up -d --no-deps "$@"
-```
+- **Step 3:** choose the backup you want, and the notes saved with it if there are any.
+- **Step 4:** if there are no notes, paste this instead, with the real file name and release:
+
+    ```sh
+    dump=backups/portfolio-YYYYMMDDTHHMMSSZ.dump
+    previous_release=<matching-release-commit>
+    git log -1 --oneline "$previous_release" && ls "$dump"
+    ```
+
+    You should see the release, then the name of the backup.
+- **Step 9:** you should see `database ready`. Ignore the rest, and always go on to step 10.
+
+Do not migrate the restored database forward by hand. Afterwards the server is on the backup's
+release and not on `main`, so use
+[Updating again after a rollback](#updating-again-after-a-rollback) for the next update.
+
+The backup is restored as `portfolio`, which owns its objects, so it cannot run with superuser
+rights.
 
 On a new server, follow [First install](#first-install) only through creating `.env`
 and the backup folder. Copy the private schedule and dump securely. Set the dashboard
-password only if needed, then use the same detection, matching-release checkout, build,
-database start, restore, health and service start sequence above. Do not create a new
-schema with `migrate` before or after restoring. Restart any Akahu timer only after health
-passes. Leave services stopped on restore or health failure.
+password only if needed. Leave `DASHBOARD_BIND=127.0.0.1` until Tailscale is running on the new
+server: with an address the server does not have yet, `web` fails and `backup` never starts.
+Then do steps 3 to 15 with the differences above. In step 5, type `web_enabled=true` if you use
+the dashboard, because there is no container to find yet. If you use the Akahu timer,
+[install it](AKAHU.md#nightly-run-and-monitoring) after step 14, because step 15 can only start a
+timer that is installed. Do not create a new schema with `migrate` before or after restoring.
+Leave services stopped if the restore or the health check fails.
 
 ## Notes
 
@@ -601,6 +1041,44 @@ passes. Leave services stopped on restore or health failure.
 - The app and the backups log in as the `portfolio` role, which owns its own database but
   is not a superuser and cannot connect to any other database. The `postgres` superuser
   password is only given to the database container.
+
+## Container networks
+
+Each service joins only the networks it needs, so a break-in to one container reaches less:
+
+| Service | Database | Internet | Published port |
+| --- | --- | --- | --- |
+| `db` | itself | no | none |
+| `web` | yes | no working connection | the dashboard |
+| `migrate`, `scheduler` | yes | yes: prices, Akahu, Gmail, mail, monitoring pings | none |
+| `backup` | yes | yes: its optional monitoring ping | none |
+
+`db` is on an internal Docker network, which has no route out. An internal network cannot
+publish a port, so `web` also joins the `dashboard` network, where Docker's outbound address
+translation is off. Replies from the internet cannot find their way back to `web`, so it
+cannot hold a connection open.
+
+What this does not do:
+
+- **It is not a firewall for `web`.** Packets can still leave the server unanswered, and
+  Docker still forwards its DNS lookups, so a determined attacker could leak small amounts of
+  data. A proxy container in front of `web` would be the way to block it completely.
+- **It does not protect the server from its own containers.** A container can still connect
+  to services listening on all of the server's addresses, such as SSH.
+
+Docker Engine 28.0.0 or later is needed. Older versions let other machines on your home
+network reach a port published to `127.0.0.1`, and those before 25.0.5 also forward DNS
+lookups from an internal network. Check with `docker version`.
+
+After any change here, or to Docker itself, check the running server:
+
+```sh
+scripts/check-compose-networks.sh                # every line should start with "ok"
+```
+
+If `docker network ls` shows `portfolio-digest_default`, the server was set up when every
+container shared one network, and these limits are not in place yet. Do
+[First update to separate networks](#first-update-to-separate-networks).
 
 ## Dashboard upgrade note
 
@@ -665,7 +1143,8 @@ can act globally because clients share the apparent address. Forwarded headers a
 not trusted. A global ceiling of 50 failures in five minutes also limits attempts
 across all clients. Restarting web revokes sessions and resets these limits.
 Do not run multiple workers or replicas.
-Rotate the password by editing `.env` and recreating web. Access logs are disabled and
+Rotate the password by editing `.env` and recreating web and scheduler, which both hold it:
+see [INCIDENT.md](INCIDENT.md#database-and-dashboard). Access logs are disabled and
 password fields are never returned in error responses.
 
 Use the CLI import commands in [IMPORTING.md](IMPORTING.md) for broker files. The dashboard
@@ -688,20 +1167,142 @@ Values exclude cash; changes in value include trades and are not investment retu
 ## Optional Sekreton deployment action
 
 After first install, the manual `server` action in `.sekreton/config.toml` runs
-`scripts/deploy.sh` over SSH. The server must already have Docker Compose, a `main`
-checkout, its private `.env`, and a working backup directory. Disable the old systemd
-price timer as described above before the first action. Under Settings → Deploy & Publish,
-set `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_CHECKOUT` (absolute path without spaces),
-`DEPLOY_SSH_KEY` and `DEPLOY_KNOWN_HOSTS` (a host key verified independently).
-The deployment identity needs access to that checkout and Docker. Mail and database
-credentials stay in the server's `.env`; the action does not receive them.
+`scripts/deploy.sh`, which signs in to the server over SSH and asks for an update. It never
+runs by itself on merge. The update is `scripts/server-update.sh`, which is already on the
+server. The deploy key is tied to that one script, so a stolen key cannot open a shell, copy
+files or read `.env`.
 
-The script preserves the server's schedule configuration, fast-forwards `main`, takes a
-backup and records recovery metadata before updating code. It builds the app and optional
-web, stops scheduler and web before migrating, checks database health, then starts the
-services including web when enabled. Migration or health failure leaves scheduler and web
-stopped for investigation.
-Deployment does not run automatically on merge.
+**This action cannot be used yet.** The server can only be reached over Tailscale, and there is
+no supported way for a Sekreton action to join your Tailscale network. **Do not forward SSH from
+the internet to make it work,** on your router or with Tailscale Funnel: that would open the
+server's sign-in to everyone. Until there is a supported way, update by hand with the steps in
+[Updating](#updating), and leave the setup below.
+
+**If you used this action before, remove the old key now.** It can still open a full shell.
+Delete its line from `~/.ssh/authorized_keys` in the account it signed in to, and delete the
+`DEPLOY_SSH_KEY` and `DEPLOY_CHECKOUT` secrets under Settings → Deploy & Publish.
+
+The script takes a backup and records recovery metadata, preserves the server's schedule
+configuration, then fast-forwards `main`. It builds the app and optional web, stops scheduler
+and web before migrating, checks database health, then starts the services including web when
+enabled. Migration or health failure leaves scheduler and web stopped for investigation. It takes
+a lock, so it cannot start while another run of it is going. Commands typed by hand do not take
+that lock, so use the script for updates by hand too. Mail and database credentials stay in the
+server's `.env`; the action does not receive them.
+
+The setup below is for when the action can be used. It is done once, by hand, on the server.
+Bring the server up to date with [Updating](#updating) first, so that
+`scripts/server-update.sh` is there. Disable the old systemd price timer as described above.
+
+### 1. Create the deploy user
+
+Use an account that does nothing else. It has no password and no sudo. **It does have Docker
+access, and that is as powerful as root**, which is why its key must be limited in steps 2
+and 3. It has to own the checkout, `.env`, the backup folder and the Akahu timer.
+
+```sh
+# As your own user. Replace <deploy-user> with the name you choose.
+sudo adduser --disabled-password --gecos "" <deploy-user>
+sudo usermod -aG docker <deploy-user>
+sudo loginctl enable-linger <deploy-user>        # keeps its Akahu timer running
+
+# Stop everything using the old location, then move it.
+systemctl --user disable --now portfolio-digest-akahu.timer    # only if installed
+cd ~/portfolio-digest
+docker compose stop
+cd ~
+sudo mv ~/portfolio-digest /home/<deploy-user>/portfolio-digest
+sudo chown -R <deploy-user>: /home/<deploy-user>/portfolio-digest
+```
+
+If `BACKUP_DIR` is outside the checkout, change its owner in the same way. Then start the
+services again as the new user:
+
+```sh
+sudo -iu <deploy-user>
+cd ~/portfolio-digest
+git remote get-url origin                        # must be the https:// address
+nano .env                                        # BACKUP_UID and BACKUP_GID: see below
+docker compose up -d db backup scheduler         # add web if you use the dashboard
+```
+
+Set `BACKUP_UID` and `BACKUP_GID` to what `id -u` and `id -g` print for the new user. If you
+use the Akahu timer, first let this user's sessions manage it, then install it again from
+[Akahu setup](AKAHU.md#nightly-run-and-monitoring):
+
+```sh
+echo 'export XDG_RUNTIME_DIR=/run/user/$(id -u)' >> ~/.profile
+. ~/.profile
+```
+
+From now on, run the commands in this guide as this user, starting with
+`sudo -iu <deploy-user>` from your own account.
+
+### 2. Limit the key
+
+On your own computer, make a key used for nothing else:
+
+```sh
+ssh-keygen -t ed25519 -N "" -C portfolio-digest-deploy -f portfolio-digest-deploy
+```
+
+On the server, as the deploy user, add its public half to `~/.ssh/authorized_keys` as one
+line. The folder needs mode `700` and the file `600`:
+
+```text
+restrict,command="/home/<deploy-user>/portfolio-digest/scripts/server-update.sh" ssh-ed25519 <public key>
+```
+
+`command=` runs the update whatever the caller asks for. `restrict` turns off terminals and
+every kind of forwarding.
+
+### 3. Limit the user
+
+This repeats the limits in the SSH server's own settings, so that a key added to
+`authorized_keys` later is held to them too. As your own user, create
+`/etc/ssh/sshd_config.d/portfolio-digest-deploy.conf`:
+
+```text
+Match User <deploy-user>
+    ForceCommand /home/<deploy-user>/portfolio-digest/scripts/server-update.sh
+    AuthenticationMethods publickey
+    PasswordAuthentication no
+    PermitTTY no
+    AllowTcpForwarding no
+    DisableForwarding yes
+```
+
+Keep your current session open while you check and load it:
+
+```sh
+sudo sshd -t && sudo systemctl reload ssh
+# Must print the forced command. If it prints "none", sshd is not reading that folder.
+sudo sshd -T -C user=<deploy-user>,host=any,addr=127.0.0.1 | grep forcecommand
+```
+
+If you use Tailscale SSH (`tailscale up --ssh`), it answers SSH over Tailscale itself and
+ignores both of these files. Turn it off, or make sure your tailnet policy lets nobody sign in
+as the deploy user.
+
+### 4. Give Sekreton the key
+
+Under Settings → Deploy & Publish, set these four secrets, then delete the private key file
+from your computer:
+
+- `DEPLOY_HOST`: the server's private address. There is no supported way for Sekreton to reach
+  it yet, as the start of this section says. Never forward SSH from the internet to it.
+- `DEPLOY_USER`: the deploy user's name.
+- `DEPLOY_SSH_KEY`: the whole private key file.
+- `DEPLOY_KNOWN_HOSTS`: the address, a space, then the contents of
+  `/etc/ssh/ssh_host_ed25519_key.pub` read on the server itself.
+
+Run the `server` action once. If it fails with `portfolio-digest-update: command not found`,
+the key is not limited: go back to step 2.
+
+Whoever steals this key can still start updates, each with a backup and a short restart, or
+cut one off part-way and leave the app stopped. They can also fill the disk with backups, because
+backups are deleted only by age (`BACKUP_KEEP_DAYS`), however many there are. Deleting the key's
+line from `authorized_keys` stops all of this. See [INCIDENT.md](INCIDENT.md).
 
 ### Price and movement alerts
 

@@ -1,5 +1,7 @@
 # Runs on your home server. Only the dashboard publishes a private host port.
-# The database stays on the compose network. Secrets come from .env.
+# The database and the dashboard cannot open connections to the internet: see `networks` at
+# the end. Every service lists its networks, because one that does not joins a default
+# network with internet access. Secrets come from .env.
 
 name: portfolio-digest
 
@@ -14,6 +16,8 @@ services:
     # postgres:18-alpine
     image: postgres:18-alpine@sha256:123b17998ccaf47e53b502e8c6a1e79afd8f579c6f3eec83c563da026f957395
     logging: *container_logging
+    networks:
+      - data
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
@@ -33,6 +37,9 @@ services:
   migrate:
     build: .
     logging: *container_logging
+    networks:
+      - data
+      - egress
     restart: "no"
     read_only: true
     tmpfs:
@@ -103,6 +110,9 @@ services:
   scheduler:
     build: .
     logging: *container_logging
+    networks:
+      - data
+      - egress
     restart: unless-stopped
     init: true
     read_only: true
@@ -139,6 +149,9 @@ services:
     # postgres:18-alpine
     image: postgres:18-alpine@sha256:123b17998ccaf47e53b502e8c6a1e79afd8f579c6f3eec83c563da026f957395
     logging: *container_logging
+    networks:
+      - data
+      - egress
     restart: unless-stopped
     entrypoint: ["/bin/sh", "/scripts/backup.sh"]
     # A small init process, so `docker compose stop backup` ends the script straight away
@@ -179,6 +192,9 @@ services:
   web:
     build: .
     logging: *container_logging
+    networks:
+      - data
+      - dashboard
     restart: unless-stopped
     read_only: true
     tmpfs:
@@ -214,6 +230,20 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+
+# Who can reach what, and the limits of this, are in docs/DEPLOY.md, "Container networks".
+# Check a running server with scripts/check-compose-networks.sh.
+networks:
+  # Database traffic only. Docker gives an internal network no route out.
+  data:
+    internal: true
+  # Outbound access for prices, Akahu, Gmail, mail and monitoring pings.
+  egress: {}
+  # Only here so `web` can publish its port, which an internal network cannot do. Without
+  # address translation, replies from the internet never find their way back to `web`.
+  dashboard:
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
 
 volumes:
   pgdata:
